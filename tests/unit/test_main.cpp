@@ -452,6 +452,27 @@ CPPC_TEST(sema_class_access_control) {
     CPPC_ASSERT_EQ(diags.error_count(), 1u);
 }
 
+CPPC_TEST(mangler_operators) {
+    TypeArena arena;
+    CPPC_ASSERT_EQ(
+        Mangler::mangle_function({}, "operator+", {arena.int_type(), arena.int_type()}, false),
+        std::string("_Zplii"));
+    CPPC_ASSERT_EQ(Mangler::mangle_method({"std"}, "ostream", "operator<<", {arena.int_type()},
+                                          false),
+                   std::string("_ZN3std7ostreamlsEi"));
+    CPPC_ASSERT_EQ(Mangler::mangle_method({}, "Buf", "operator[]", {arena.int_type()}, true),
+                   std::string("_ZNK3BufixEi"));
+    CPPC_ASSERT_EQ(Mangler::mangle_method({}, "Add", "operator()",
+                                          {arena.int_type(), arena.int_type()}, false),
+                   std::string("_ZN3AddclEii"));
+    CPPC_ASSERT_EQ(
+        Mangler::mangle_method({}, "Vec", "operator+=", {arena.double_type()}, false),
+        std::string("_ZN3VecpLEd"));
+    CPPC_ASSERT_EQ(
+        Mangler::mangle_method({}, "Vec", "operator=", {arena.int_type()}, false),
+        std::string("_ZN3VecaSEi"));
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }
