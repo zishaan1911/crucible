@@ -27,6 +27,11 @@ public:
     static std::string mangle_vtable(const std::vector<std::string>& ns_path,
                                      const std::string& struct_name);
 
+    static std::string mangle_template_function(const std::vector<std::string>& ns_path,
+                                                const std::string& name,
+                                                const std::string& mangled_targs,
+                                                const std::vector<const Type*>& param_types);
+
     static std::string mangle_type(const Type* type);
 };
 
