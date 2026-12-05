@@ -120,6 +120,12 @@ struct CharLiteralExpr : Expr {
     CharLiteralExpr(SourceSpan s, char v) : value(v) { span = s; }
 };
 
+struct StringLiteralExpr : Expr {
+    std::string value;
+
+    StringLiteralExpr(SourceSpan s, std::string v) : value(std::move(v)) { span = s; }
+};
+
 struct BoolLiteralExpr : Expr {
     bool value;
 
@@ -382,6 +388,22 @@ struct ReturnStmt : Stmt {
     ReturnStmt(SourceSpan s, std::unique_ptr<Expr> v) : value(std::move(v)) { span = s; }
 };
 
+struct SwitchCase {
+    SourceSpan span{};
+    std::optional<int64_t> value;  // std::nullopt for default:
+    std::vector<std::unique_ptr<Stmt>> stmts;
+};
+
+struct SwitchStmt : Stmt {
+    std::unique_ptr<Expr> cond;
+    std::vector<SwitchCase> cases;
+
+    SwitchStmt(SourceSpan s, std::unique_ptr<Expr> c, std::vector<SwitchCase> cs)
+        : cond(std::move(c)), cases(std::move(cs)) {
+        span = s;
+    }
+};
+
 // ============================================================
 // Declarations
 // ============================================================
@@ -400,12 +422,24 @@ struct FunctionDecl {
     std::vector<ParamDecl> params;
     std::unique_ptr<BlockStmt> body;  // nullptr for forward declaration / prototype
     bool is_extern_c = false;
+    bool is_variadic = false;
     const Type* resolved_type = nullptr;
+    std::string mangled_name;
+};
+
+struct GlobalVarDecl {
+    SourceSpan span{};
+    std::unique_ptr<TypeExpr> type;
+    std::string name;
+    std::unique_ptr<Expr> init;
+    bool is_extern_c = false;
+    Symbol* resolved_symbol = nullptr;
     std::string mangled_name;
 };
 
 struct TranslationUnit {
     std::vector<TypeAliasDecl> aliases;
+    std::vector<std::unique_ptr<GlobalVarDecl>> globals;
     std::vector<std::unique_ptr<FunctionDecl>> functions;
 };
 
