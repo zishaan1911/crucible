@@ -149,6 +149,8 @@ bool can_start_unary_expr(TokenKind k) {
         case TokenKind::KwThis:
         case TokenKind::KwNullptr:
         case TokenKind::KwSizeof:
+        case TokenKind::KwNew:
+        case TokenKind::KwDelete:
         case TokenKind::KwStaticCast:
         case TokenKind::LParen:
         case TokenKind::Plus:
@@ -685,16 +687,29 @@ void Parser::parse_struct_into(DeclContainer target) {
             continue;
         }
         auto first_t = parse_ptr_ref_prefixes(clone_type_expr(base_t.get()));
-        if (!check(TokenKind::Identifier)) {
-            diags_.error(peek().span, "expected member name");
-            synchronize_stmt();
-            continue;
+        Token mname_tok;
+        std::string mname;
+        bool is_op = false;
+        if (check(TokenKind::KwOperator)) {
+            is_op = true;
+            mname_tok = peek();
+            mname = parse_operator_name();
+            if (mname.empty()) {
+                synchronize_stmt();
+                continue;
+            }
+        } else {
+            if (!check(TokenKind::Identifier)) {
+                diags_.error(peek().span, "expected member name");
+                synchronize_stmt();
+                continue;
+            }
+            mname_tok = advance();
+            mname = mname_tok.lexeme;
         }
-        Token mname_tok = advance();
 
         if (check(TokenKind::LParen)) {
-            auto fn = parse_function_rest(mstart, std::move(first_t), mname_tok.lexeme, false,
-                                          true);
+            auto fn = parse_function_rest(mstart, std::move(first_t), mname, false, true);
             if (fn) {
                 fn->is_method = true;
                 fn->access = cur_access;
@@ -704,6 +719,11 @@ void Parser::parse_struct_into(DeclContainer target) {
             } else {
                 synchronize_stmt();
             }
+            continue;
+        }
+        if (is_op) {
+            diags_.error(peek().span, "expected '(' after operator name");
+            synchronize_stmt();
             continue;
         }
 
@@ -935,23 +955,41 @@ void Parser::parse_func_or_global_into(DeclContainer target, bool is_extern_c) {
     }
 
     auto first_type = parse_ptr_ref_prefixes(clone_type_expr(base_type.get()));
-    if (!check(TokenKind::Identifier)) {
-        diags_.error(peek().span,
-                     std::string("expected declaration name, got ") + token_kind_name(peek().kind));
-        synchronize_top_level();
-        return;
+    Token name_tok;
+    std::string decl_name;
+    bool is_op = false;
+    if (check(TokenKind::KwOperator)) {
+        is_op = true;
+        name_tok = peek();
+        decl_name = parse_operator_name();
+        if (decl_name.empty()) {
+            synchronize_top_level();
+            return;
+        }
+    } else {
+        if (!check(TokenKind::Identifier)) {
+            diags_.error(peek().span, std::string("expected declaration name, got ") +
+                                           token_kind_name(peek().kind));
+            synchronize_top_level();
+            return;
+        }
+        name_tok = advance();
+        decl_name = name_tok.lexeme;
     }
-    Token name_tok = advance();
 
     if (check(TokenKind::LParen)) {
-        auto fn = parse_function_rest(start_span, std::move(first_type), name_tok.lexeme,
-                                      is_extern_c);
+        auto fn = parse_function_rest(start_span, std::move(first_type), decl_name, is_extern_c);
         if (fn) {
             fn->namespace_path = namespace_stack_;
             target.functions.push_back(std::move(fn));
         } else {
             synchronize_top_level();
         }
+        return;
+    }
+    if (is_op) {
+        diags_.error(peek().span, "expected '(' after operator name");
+        synchronize_top_level();
         return;
     }
 
@@ -1455,6 +1493,41 @@ std::unique_ptr<Expr> Parser::parse_expr(int min_prec) {
     return lhs;
 }
 
+std::string Parser::parse_operator_name() {
+    expect(TokenKind::KwOperator, "expected 'operator'");
+    const Token& op = peek();
+    switch (op.kind) {
+        case TokenKind::Plus: advance(); return "operator+";
+        case TokenKind::Minus: advance(); return "operator-";
+        case TokenKind::Star: advance(); return "operator*";
+        case TokenKind::Slash: advance(); return "operator/";
+        case TokenKind::Percent: advance(); return "operator%";
+        case TokenKind::Equal: advance(); return "operator==";
+        case TokenKind::NotEqual: advance(); return "operator!=";
+        case TokenKind::Less: advance(); return "operator<";
+        case TokenKind::LessEqual: advance(); return "operator<=";
+        case TokenKind::Greater: advance(); return "operator>";
+        case TokenKind::GreaterEqual: advance(); return "operator>=";
+        case TokenKind::ShiftLeft: advance(); return "operator<<";
+        case TokenKind::ShiftRight: advance(); return "operator>>";
+        case TokenKind::PlusAssign: advance(); return "operator+=";
+        case TokenKind::MinusAssign: advance(); return "operator-=";
+        case TokenKind::Assign: advance(); return "operator=";
+        case TokenKind::LBracket:
+            advance();
+            if (!expect(TokenKind::RBracket, "expected ']' in operator[]")) return "";
+            return "operator[]";
+        case TokenKind::LParen:
+            advance();
+            if (!expect(TokenKind::RParen, "expected ')' in operator()")) return "";
+            return "operator()";
+        default:
+            diags_.error(op.span, std::string("unsupported overloadable operator '") +
+                                      op.lexeme + "'");
+            return "";
+    }
+}
+
 std::unique_ptr<Expr> Parser::parse_unary_expr() {
     const Token& tok = peek();
 
@@ -1498,6 +1571,48 @@ std::unique_ptr<Expr> Parser::parse_unary_expr() {
         if (!e) return nullptr;
         return std::make_unique<SizeofExpr>(SourceSpan::merge(start_span, e->span), nullptr,
                                             std::move(e));
+    }
+
+    if (match(TokenKind::KwNew)) {
+        SourceSpan start_span = tok.span;
+        auto base = parse_base_type();
+        if (!base) return nullptr;
+        auto alloc_t = parse_ptr_ref_prefixes(std::move(base));
+        std::unique_ptr<Expr> arr_sz;
+        std::vector<std::unique_ptr<Expr>> args;
+        bool has_parens = false;
+        if (match(TokenKind::LBracket)) {
+            arr_sz = parse_expr();
+            if (!arr_sz) return nullptr;
+            if (!expect(TokenKind::RBracket, "expected ']' after new array size")) return nullptr;
+        } else if (match(TokenKind::LParen)) {
+            has_parens = true;
+            if (!check(TokenKind::RParen)) {
+                while (true) {
+                    auto arg = parse_assignment_expr();
+                    if (!arg) return nullptr;
+                    args.push_back(std::move(arg));
+                    if (!match(TokenKind::Comma)) break;
+                }
+            }
+            if (!expect(TokenKind::RParen, "expected ')' after new arguments")) return nullptr;
+        }
+        SourceSpan sp = SourceSpan::merge(start_span, previous().span);
+        return std::make_unique<NewExpr>(sp, std::move(alloc_t), std::move(arr_sz),
+                                         std::move(args), has_parens);
+    }
+
+    if (match(TokenKind::KwDelete)) {
+        SourceSpan start_span = tok.span;
+        bool is_arr = false;
+        if (match(TokenKind::LBracket)) {
+            if (!expect(TokenKind::RBracket, "expected ']' after 'delete['")) return nullptr;
+            is_arr = true;
+        }
+        auto operand = parse_unary_expr();
+        if (!operand) return nullptr;
+        SourceSpan sp = SourceSpan::merge(start_span, operand->span);
+        return std::make_unique<DeleteExpr>(sp, std::move(operand), is_arr);
     }
 
     if (match(TokenKind::Minus)) {
