@@ -436,7 +436,12 @@ std::string Preprocessor::substitute_func_macro(const Macro& m,
             }
             continue;
         }
-        if (c == '#' && !(i + 1 < body.size() && body[i + 1] == '#')) {
+        if (c == '#' && i + 1 < body.size() && body[i + 1] == '#') {
+            raw_sub += "##";
+            i += 2;
+            continue;
+        }
+        if (c == '#') {
             size_t j = i + 1;
             while (j < body.size() && (body[j] == ' ' || body[j] == '\t')) ++j;
             if (j < body.size() && is_ident_start(body[j])) {
