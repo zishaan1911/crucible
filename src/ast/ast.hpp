@@ -202,6 +202,36 @@ struct ConstructExpr : Expr {
     }
 };
 
+struct NewExpr : Expr {
+    std::unique_ptr<TypeExpr> alloc_type;
+    std::unique_ptr<Expr> array_size;
+    std::vector<std::unique_ptr<Expr>> args;
+    bool has_parens = false;
+    TypePtr elem_type;
+    FunctionDecl* resolved_ctor = nullptr;
+
+    NewExpr(SourceSpan s, std::unique_ptr<TypeExpr> t, std::unique_ptr<Expr> arr_sz,
+            std::vector<std::unique_ptr<Expr>> a, bool parens = false)
+        : alloc_type(std::move(t)),
+          array_size(std::move(arr_sz)),
+          args(std::move(a)),
+          has_parens(parens) {
+        span = s;
+    }
+};
+
+struct DeleteExpr : Expr {
+    std::unique_ptr<Expr> expr;
+    bool is_array = false;
+    TypePtr elem_type;
+    FunctionDecl* resolved_dtor = nullptr;
+
+    DeleteExpr(SourceSpan s, std::unique_ptr<Expr> e, bool arr)
+        : expr(std::move(e)), is_array(arr) {
+        span = s;
+    }
+};
+
 enum class UnaryOp {
     Neg,
     Pos,
@@ -262,6 +292,8 @@ struct BinaryExpr : Expr {
     BinaryOp op;
     std::unique_ptr<Expr> lhs;
     std::unique_ptr<Expr> rhs;
+    FunctionDecl* resolved_operator = nullptr;
+    bool is_member_operator = false;
 
     BinaryExpr(SourceSpan s, BinaryOp o, std::unique_ptr<Expr> l, std::unique_ptr<Expr> r)
         : op(o), lhs(std::move(l)), rhs(std::move(r)) {
@@ -287,6 +319,7 @@ struct CallExpr : Expr {
     std::vector<std::unique_ptr<Expr>> args;
     FunctionDecl* resolved_callee = nullptr;
     bool is_implicit_this_call = false;
+    bool is_functor_call = false;
 
     CallExpr(SourceSpan s, std::string name, std::unique_ptr<Expr> c,
              std::vector<std::unique_ptr<Expr>> a)
@@ -298,6 +331,8 @@ struct CallExpr : Expr {
 struct SubscriptExpr : Expr {
     std::unique_ptr<Expr> base;
     std::unique_ptr<Expr> index;
+    FunctionDecl* resolved_operator = nullptr;
+    bool is_member_operator = false;
 
     SubscriptExpr(SourceSpan s, std::unique_ptr<Expr> b, std::unique_ptr<Expr> idx)
         : base(std::move(b)), index(std::move(idx)) {
