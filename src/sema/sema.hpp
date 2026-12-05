@@ -52,7 +52,13 @@ private:
     FunctionDecl* resolve_overload(const std::vector<FunctionDecl*>& candidates,
                                    const std::vector<std::unique_ptr<Expr>>& args,
                                    const std::vector<const Type*>& arg_types,
-                                   SourceSpan call_span, const std::string& callee_name);
+                                   SourceSpan call_span, const std::string& callee_name,
+                                   bool emit_diag = true);
+    FunctionDecl* resolve_overload_exprs(const std::vector<FunctionDecl*>& candidates,
+                                         const std::vector<const Expr*>& args,
+                                         const std::vector<const Type*>& arg_types,
+                                         SourceSpan call_span, const std::string& callee_name,
+                                         bool emit_diag = true);
 
     void predeclare_namespaces(const std::vector<std::unique_ptr<NamespaceDecl>>& nss,
                                NamespaceScope* parent);
