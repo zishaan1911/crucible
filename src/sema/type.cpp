@@ -72,6 +72,47 @@ std::string FunctionType::to_string() const {
     return ss.str();
 }
 
+std::string StructType::to_string() const {
+    if (ns_path_.empty()) return name_;
+    std::string out;
+    for (const auto& ns : ns_path_) {
+        out += ns + "::";
+    }
+    return out + name_;
+}
+
+const FieldInfo* StructType::find_field(const std::string& fname) const {
+    for (const auto& f : fields_) {
+        if (f.name == fname) return &f;
+    }
+    return nullptr;
+}
+
+void StructType::compute_layout() {
+    uint32_t offset = 0;
+    uint32_t max_align = 1;
+    for (auto& f : fields_) {
+        uint32_t fa = f.type ? f.type->align_bytes() : 1;
+        uint32_t fs = f.type ? f.type->size_bytes() : 1;
+        if (fa == 0) fa = 1;
+        if (fs == 0) fs = 1;
+        uint32_t rem = offset % fa;
+        if (rem != 0) offset += (fa - rem);
+        f.offset = offset;
+        offset += fs;
+        if (fa > max_align) max_align = fa;
+    }
+    if (offset == 0) {
+        offset = 1;  // C++ empty struct has size >= 1
+    } else {
+        uint32_t rem = offset % max_align;
+        if (rem != 0) offset += (max_align - rem);
+    }
+    size_ = offset;
+    align_ = max_align;
+    is_complete_ = true;
+}
+
 TypeArena::TypeArena()
     : error_(std::make_unique<BuiltinType>(TypeKind::Error)),
       void_(std::make_unique<BuiltinType>(TypeKind::Void)),
@@ -155,6 +196,14 @@ const FunctionType* TypeArena::get_function_type(const Type* ret, std::vector<co
     auto created = std::make_unique<FunctionType>(ret, std::move(params), is_variadic);
     const FunctionType* ptr = created.get();
     fn_types_.push_back(std::move(created));
+    return ptr;
+}
+
+StructType* TypeArena::create_struct_type(std::string name, std::vector<std::string> ns_path,
+                                           bool is_class) {
+    auto created = std::make_unique<StructType>(std::move(name), std::move(ns_path), is_class);
+    StructType* ptr = created.get();
+    struct_types_.push_back(std::move(created));
     return ptr;
 }
 
