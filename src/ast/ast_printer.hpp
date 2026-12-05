@@ -17,6 +17,7 @@ private:
 
     void indent();
     void print_type(const TypeExpr* t);
+    void print_namespace(const NamespaceDecl& ns);
     void print_function(const FunctionDecl& fn);
     void print_stmt(const Stmt& s);
     void print_expr(const Expr& e);
