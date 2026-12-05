@@ -367,7 +367,9 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
             seen_double = true;
             any = true;
             break;
-        } else if (!any && (check(TokenKind::Identifier) || check(TokenKind::ColonColon)) &&
+        } else if (!seen_void && !seen_bool && !seen_double && !seen_char && !seen_int &&
+                   !seen_short && long_count == 0 && !seen_signed && !seen_unsigned &&
+                   (check(TokenKind::Identifier) || check(TokenKind::ColonColon)) &&
                    starts_type()) {
             alias_global_qual = match(TokenKind::ColonColon);
             while (check(TokenKind::Identifier) && peek(1).kind == TokenKind::ColonColon) {
