@@ -33,18 +33,30 @@ private:
     void synchronize_stmt();
 
     bool starts_type(size_t offset = 0) const;
+    bool starts_qualified_name(size_t offset = 0) const;
     std::unique_ptr<TypeExpr> parse_base_type();
     std::unique_ptr<TypeExpr> parse_ptr_ref_prefixes(std::unique_ptr<TypeExpr> base);
     std::unique_ptr<TypeExpr> parse_array_suffixes(std::unique_ptr<TypeExpr> elem);
     std::unique_ptr<TypeExpr> parse_type_id();
 
-    void parse_top_level_into(TranslationUnit& tu, bool is_extern_c);
-    void parse_func_or_global_into(TranslationUnit& tu, bool is_extern_c);
+    struct DeclContainer {
+        std::vector<TypeAliasDecl>& aliases;
+        std::vector<UsingNamespaceDecl>& using_directives;
+        std::vector<std::unique_ptr<GlobalVarDecl>>& globals;
+        std::vector<std::unique_ptr<FunctionDecl>>& functions;
+        std::vector<std::unique_ptr<NamespaceDecl>>& namespaces;
+    };
+
+    void parse_container_item(DeclContainer target, bool is_extern_c);
+    void parse_func_or_global_into(DeclContainer target, bool is_extern_c);
+    void parse_namespace_into(DeclContainer target);
+    std::optional<UsingNamespaceDecl> parse_using_namespace();
     std::optional<TypeAliasDecl> parse_typedef_decl();
     std::optional<TypeAliasDecl> parse_using_alias_decl();
     std::unique_ptr<FunctionDecl> parse_function_rest(
         SourceSpan start_span, std::unique_ptr<TypeExpr> ret_type, std::string name,
         bool is_extern_c);
+    void register_alias_name(const std::string& name);
 
     std::unique_ptr<BlockStmt> parse_block();
     std::unique_ptr<Stmt> parse_stmt();
@@ -69,6 +81,8 @@ private:
     DiagnosticEngine& diags_;
     size_t pos_ = 0;
     std::unordered_set<std::string> known_type_names_;
+    std::unordered_set<std::string> known_namespaces_;
+    std::vector<std::string> namespace_stack_;
 };
 
 }  // namespace cppc

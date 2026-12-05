@@ -1,0 +1,105 @@
+#include "sema/mangler.hpp"
+
+#include <sstream>
+
+namespace cppc {
+
+namespace {
+
+std::string encode_len_name(const std::string& s) {
+    return std::to_string(s.size()) + s;
+}
+
+}  // namespace
+
+std::string Mangler::mangle_type(const Type* type) {
+    if (!type) return "v";
+    switch (type->kind()) {
+        case TypeKind::Error: return "v";
+        case TypeKind::Void: return "v";
+        case TypeKind::Bool: return "b";
+        case TypeKind::Char: return "c";
+        case TypeKind::UChar: return "h";
+        case TypeKind::Short: return "s";
+        case TypeKind::UShort: return "t";
+        case TypeKind::Int: return "i";
+        case TypeKind::UInt: return "j";
+        case TypeKind::Long: return "l";
+        case TypeKind::ULong: return "m";
+        case TypeKind::LongLong: return "x";
+        case TypeKind::ULongLong: return "y";
+        case TypeKind::Double: return "d";
+        case TypeKind::Nullptr: return "Dn";
+        case TypeKind::Const: {
+            auto* ct = static_cast<const ConstType*>(type);
+            return "K" + mangle_type(ct->inner());
+        }
+        case TypeKind::Pointer: {
+            auto* pt = static_cast<const PointerType*>(type);
+            return "P" + mangle_type(pt->pointee());
+        }
+        case TypeKind::Reference: {
+            auto* rt = static_cast<const ReferenceType*>(type);
+            return "R" + mangle_type(rt->pointee());
+        }
+        case TypeKind::Array: {
+            auto* at = static_cast<const ArrayType*>(type);
+            return "A" + std::to_string(at->count()) + "_" + mangle_type(at->element_type());
+        }
+        case TypeKind::Function:
+            return "F";
+    }
+    return "v";
+}
+
+std::string Mangler::mangle_function(const std::vector<std::string>& ns_path,
+                                     const std::string& name,
+                                     const std::vector<const Type*>& param_types,
+                                     bool is_extern_c, bool is_variadic) {
+    if (is_extern_c || (ns_path.empty() && name == "main")) {
+        return name;
+    }
+
+    std::ostringstream ss;
+    ss << "_Z";
+    if (!ns_path.empty()) {
+        ss << "N";
+        for (const auto& ns : ns_path) {
+            ss << encode_len_name(ns);
+        }
+        ss << encode_len_name(name) << "E";
+    } else {
+        ss << encode_len_name(name);
+    }
+
+    if (param_types.empty() && !is_variadic) {
+        ss << "v";
+    } else {
+        for (const Type* pt : param_types) {
+            ss << mangle_type(pt);
+        }
+        if (is_variadic) {
+            ss << "z";
+        }
+    }
+    return ss.str();
+}
+
+std::string Mangler::mangle_global(const std::vector<std::string>& ns_path,
+                                   const std::string& name, bool is_extern_c) {
+    if (is_extern_c) {
+        return name;
+    }
+    if (ns_path.empty()) {
+        return "_ZGV" + encode_len_name(name);
+    }
+    std::ostringstream ss;
+    ss << "_ZN";
+    for (const auto& ns : ns_path) {
+        ss << encode_len_name(ns);
+    }
+    ss << encode_len_name(name) << "E";
+    return ss.str();
+}
+
+}  // namespace cppc

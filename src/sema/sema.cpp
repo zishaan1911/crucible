@@ -1,6 +1,8 @@
 #include "sema/sema.hpp"
+#include "sema/mangler.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace cppc {
 
@@ -23,15 +25,331 @@ int integer_rank(TypeKind k) {
     }
 }
 
+enum class ConvRank {
+    Exact = 0,
+    Promotion = 1,
+    Conversion = 2,
+    Ellipsis = 3,
+    Invalid = 4,
+};
+
 }  // namespace
 
-Sema::Sema(TypeArena& types, DiagnosticEngine& diags) : types_(types), diags_(diags) {}
+Sema::Sema(TypeArena& types, DiagnosticEngine& diags)
+    : types_(types), diags_(diags), root_ns_(std::make_unique<NamespaceScope>()) {
+    current_ns_ = root_ns_.get();
+    block_using_stack_.emplace_back();
+}
 
-std::string Sema::make_mangled_name(const FunctionDecl& fn) {
-    if (fn.name == "main" || fn.is_extern_c) {
-        return fn.name;
+NamespaceScope* Sema::get_or_create_child_ns(NamespaceScope* parent, const std::string& name) {
+    auto it = parent->children.find(name);
+    if (it != parent->children.end()) {
+        return it->second.get();
     }
-    return "_Z" + std::to_string(fn.name.size()) + fn.name;
+    auto child = std::make_unique<NamespaceScope>();
+    child->name = name;
+    child->parent = parent;
+    NamespaceScope* ptr = child.get();
+    parent->children.emplace(name, std::move(child));
+    return ptr;
+}
+
+NamespaceScope* Sema::resolve_namespace_path(const std::vector<std::string>& parts,
+                                             bool is_global_qualified, SourceSpan err_span) {
+    if (is_global_qualified) {
+        NamespaceScope* cur = root_ns_.get();
+        for (const auto& p : parts) {
+            auto it = cur->children.find(p);
+            if (it == cur->children.end()) {
+                diags_.error(err_span, "no namespace named '" + p + "'");
+                return nullptr;
+            }
+            cur = it->second.get();
+        }
+        return cur;
+    }
+
+    if (parts.empty()) {
+        return current_ns_;
+    }
+
+    NamespaceScope* start = nullptr;
+    for (NamespaceScope* scope = current_ns_; scope != nullptr; scope = scope->parent) {
+        auto it = scope->children.find(parts[0]);
+        if (it != scope->children.end()) {
+            start = it->second.get();
+            break;
+        }
+    }
+    if (!start) {
+        // Also search active block/namespace using-directives for first segment
+        for (auto bit = block_using_stack_.rbegin(); !start && bit != block_using_stack_.rend(); ++bit) {
+            for (NamespaceScope* uns : *bit) {
+                auto it = uns->children.find(parts[0]);
+                if (it != uns->children.end()) {
+                    start = it->second.get();
+                    break;
+                }
+            }
+        }
+    }
+    if (!start) {
+        diags_.error(err_span, "use of undeclared namespace '" + parts[0] + "'");
+        return nullptr;
+    }
+    NamespaceScope* cur = start;
+    for (size_t i = 1; i < parts.size(); ++i) {
+        auto it = cur->children.find(parts[i]);
+        if (it == cur->children.end()) {
+            diags_.error(err_span, "no member namespace '" + parts[i] + "' in '" + cur->name + "'");
+            return nullptr;
+        }
+        cur = it->second.get();
+    }
+    return cur;
+}
+
+NamespaceScope* Sema::find_qualified_namespace(const std::vector<std::string>& ns_parts,
+                                               bool is_global_qualified) const {
+    if (is_global_qualified) {
+        NamespaceScope* cur = root_ns_.get();
+        for (const auto& p : ns_parts) {
+            auto it = cur->children.find(p);
+            if (it == cur->children.end()) return nullptr;
+            cur = it->second.get();
+        }
+        return cur;
+    }
+    if (ns_parts.empty()) {
+        return current_ns_;
+    }
+
+    NamespaceScope* cur = nullptr;
+    for (NamespaceScope* sc = current_ns_; !cur && sc != nullptr; sc = sc->parent) {
+        auto it = sc->children.find(ns_parts[0]);
+        if (it != sc->children.end()) {
+            cur = it->second.get();
+            break;
+        }
+        for (NamespaceScope* uns : sc->using_namespaces) {
+            auto uit = uns->children.find(ns_parts[0]);
+            if (uit != uns->children.end()) {
+                cur = uit->second.get();
+                break;
+            }
+        }
+    }
+    for (auto bit = block_using_stack_.rbegin(); !cur && bit != block_using_stack_.rend(); ++bit) {
+        for (NamespaceScope* uns : *bit) {
+            auto uit = uns->children.find(ns_parts[0]);
+            if (uit != uns->children.end()) {
+                cur = uit->second.get();
+                break;
+            }
+        }
+    }
+    if (!cur) return nullptr;
+    for (size_t i = 1; i < ns_parts.size(); ++i) {
+        auto it = cur->children.find(ns_parts[i]);
+        if (it == cur->children.end()) return nullptr;
+        cur = it->second.get();
+    }
+    return cur;
+}
+
+Symbol* Sema::lookup_symbol(const std::vector<std::string>& ns_parts, bool is_global_qualified,
+                            const std::string& name) {
+    if (is_global_qualified || !ns_parts.empty()) {
+        NamespaceScope* cur = find_qualified_namespace(ns_parts, is_global_qualified);
+        if (!cur) return nullptr;
+        auto sit = cur->symbols.find(name);
+        return (sit != cur->symbols.end()) ? sit->second : nullptr;
+    }
+
+    // 1. Lexical local scopes (variables, parameters, block type aliases)
+    if (Symbol* local = symbols_.lookup(name)) {
+        return local;
+    }
+
+    // 2. Walk enclosing namespaces + active using-directives
+    std::unordered_set<const NamespaceScope*> visited;
+    auto search_ns_tree = [&](auto& self, NamespaceScope* ns) -> Symbol* {
+        if (!ns || !visited.insert(ns).second) return nullptr;
+        auto it = ns->symbols.find(name);
+        if (it != ns->symbols.end()) return it->second;
+        for (NamespaceScope* uns : ns->using_namespaces) {
+            if (Symbol* found = self(self, uns)) return found;
+        }
+        return nullptr;
+    };
+
+    for (auto bit = block_using_stack_.rbegin(); bit != block_using_stack_.rend(); ++bit) {
+        for (NamespaceScope* uns : *bit) {
+            if (Symbol* found = search_ns_tree(search_ns_tree, uns)) return found;
+        }
+    }
+
+    for (NamespaceScope* sc = current_ns_; sc != nullptr; sc = sc->parent) {
+        if (Symbol* found = search_ns_tree(search_ns_tree, sc)) return found;
+    }
+    return nullptr;
+}
+
+std::vector<FunctionDecl*> Sema::collect_overload_candidates(
+    const std::vector<std::string>& ns_parts, bool is_global_qualified, const std::string& name) {
+    std::vector<FunctionDecl*> result;
+    std::unordered_set<FunctionDecl*> seen_fns;
+    auto add_from_ns = [&](NamespaceScope* ns) {
+        if (!ns) return;
+        auto it = ns->overloads.find(name);
+        if (it != ns->overloads.end()) {
+            for (FunctionDecl* fn : it->second) {
+                if (seen_fns.insert(fn).second) {
+                    result.push_back(fn);
+                }
+            }
+        }
+    };
+
+    if (is_global_qualified || !ns_parts.empty()) {
+        NamespaceScope* cur = find_qualified_namespace(ns_parts, is_global_qualified);
+        add_from_ns(cur);
+        return result;
+    }
+
+    std::unordered_set<const NamespaceScope*> visited;
+    auto collect_ns_and_usings = [&](auto& self, NamespaceScope* ns) -> void {
+        if (!ns || !visited.insert(ns).second) return;
+        add_from_ns(ns);
+        for (NamespaceScope* uns : ns->using_namespaces) {
+            self(self, uns);
+        }
+    };
+
+    // Check enclosing namespaces + block using-directives at innermost level
+    bool checked_blocks = false;
+    for (NamespaceScope* sc = current_ns_; sc != nullptr; sc = sc->parent) {
+        if (!checked_blocks) {
+            checked_blocks = true;
+            for (auto bit = block_using_stack_.rbegin(); bit != block_using_stack_.rend(); ++bit) {
+                for (NamespaceScope* uns : *bit) {
+                    collect_ns_and_usings(collect_ns_and_usings, uns);
+                }
+            }
+        }
+        collect_ns_and_usings(collect_ns_and_usings, sc);
+        if (!result.empty()) {
+            break;
+        }
+    }
+    return result;
+}
+
+FunctionDecl* Sema::resolve_overload(const std::vector<FunctionDecl*>& candidates,
+                                     const std::vector<std::unique_ptr<Expr>>& args,
+                                     const std::vector<const Type*>& arg_types,
+                                     SourceSpan call_span, const std::string& callee_name) {
+    struct Viable {
+        FunctionDecl* fn;
+        std::vector<ConvRank> ranks;
+    };
+    std::vector<Viable> viable;
+
+    for (FunctionDecl* fn : candidates) {
+        const auto* fn_type = dynamic_cast<const FunctionType*>(fn->resolved_type);
+        if (!fn_type) continue;
+
+        size_t max_params = fn_type->params().size();
+        size_t min_params = max_params;
+        while (min_params > 0 && fn->params[min_params - 1].default_value != nullptr) {
+            --min_params;
+        }
+
+        if (args.size() < min_params) continue;
+        if (!fn_type->is_variadic() && args.size() > max_params) continue;
+
+        std::vector<ConvRank> ranks;
+        bool ok = true;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i >= max_params) {
+                if (!decay_type(arg_types[i])->is_scalar()) {
+                    ok = false;
+                    break;
+                }
+                ranks.push_back(ConvRank::Ellipsis);
+                continue;
+            }
+            const Type* pt = fn_type->params()[i];
+            if (auto* ref = dynamic_cast<const ReferenceType*>(pt)) {
+                if (!can_bind_reference(ref, *args[i], arg_types[i])) {
+                    ok = false;
+                    break;
+                }
+                bool same_const = (ref->pointee()->is_const() == arg_types[i]->strip_ref()->is_const());
+                ranks.push_back(same_const ? ConvRank::Exact : ConvRank::Promotion);
+            } else {
+                const Type* dst_u = pt->unqualified();
+                const Type* src_d = decay_type(arg_types[i]);
+                if (dst_u == src_d) {
+                    ranks.push_back(ConvRank::Exact);
+                } else if (dst_u->is_int() &&
+                           (src_d->is_bool() || src_d->kind() == TypeKind::Char ||
+                            src_d->kind() == TypeKind::UChar || src_d->kind() == TypeKind::Short ||
+                            src_d->kind() == TypeKind::UShort)) {
+                    ranks.push_back(ConvRank::Promotion);
+                } else if (is_assignable(pt, arg_types[i])) {
+                    ranks.push_back(ConvRank::Conversion);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            viable.push_back(Viable{fn, std::move(ranks)});
+        }
+    }
+
+    if (viable.empty()) {
+        diags_.error(call_span, "no matching function for call to '" + callee_name + "'");
+        return nullptr;
+    }
+    if (viable.size() == 1) {
+        return viable[0].fn;
+    }
+
+    auto is_better = [](const Viable& a, const Viable& b) {
+        bool strictly_better_somewhere = false;
+        for (size_t i = 0; i < a.ranks.size(); ++i) {
+            if (static_cast<int>(a.ranks[i]) > static_cast<int>(b.ranks[i])) {
+                return false;
+            }
+            if (static_cast<int>(a.ranks[i]) < static_cast<int>(b.ranks[i])) {
+                strictly_better_somewhere = true;
+            }
+        }
+        return strictly_better_somewhere;
+    };
+
+    for (size_t i = 0; i < viable.size(); ++i) {
+        bool beats_all = true;
+        for (size_t j = 0; j < viable.size(); ++j) {
+            if (i == j) continue;
+            if (!is_better(viable[i], viable[j])) {
+                beats_all = false;
+                break;
+            }
+        }
+        if (beats_all) {
+            return viable[i].fn;
+        }
+    }
+
+    diags_.error(call_span, "call to '" + callee_name + "' is ambiguous");
+    for (const auto& v : viable) {
+        diags_.note(v.fn->span, "candidate function");
+    }
+    return nullptr;
 }
 
 const Type* Sema::resolve_type_expr(const TypeExpr* te) {
@@ -56,7 +374,7 @@ const Type* Sema::resolve_type_expr(const TypeExpr* te) {
         }
     }
     if (auto* n = dynamic_cast<const NamedTypeExpr*>(te)) {
-        Symbol* sym = symbols_.lookup(n->name);
+        Symbol* sym = lookup_symbol(n->ns_parts, n->is_global_qualified, n->name);
         if (!sym || sym->kind != SymbolKind::TypeAlias) {
             diags_.error(n->span, "unknown type name '" + n->name + "'");
             return types_.error_type();
@@ -82,7 +400,7 @@ const Type* Sema::resolve_type_expr(const TypeExpr* te) {
             return types_.error_type();
         }
         if (pt->is_reference()) {
-            return pt;  // reference collapsing to lvalue reference
+            return pt;
         }
         return types_.get_reference_type(pt);
     }
@@ -120,7 +438,6 @@ const Type* Sema::usual_arithmetic_conversion(const Type* a, const Type* b) {
     if (a->is_error() || b->is_error()) return types_.error_type();
     if (a->is_floating() || b->is_floating()) return types_.double_type();
 
-    // Integer promotion to at least int
     auto promote = [&](const Type* t) -> const Type* {
         if (integer_rank(t->kind()) < integer_rank(TypeKind::Int)) {
             return types_.int_type();
@@ -144,7 +461,6 @@ const Type* Sema::usual_arithmetic_conversion(const Type* a, const Type* b) {
     if (s->size_bytes() > u->size_bytes()) {
         return s;
     }
-    // Same size, signed vs unsigned -> unsigned counterpart of s
     switch (s->kind()) {
         case TypeKind::Long: return types_.ulong_type();
         case TypeKind::LongLong: return types_.ulong_long_type();
@@ -156,7 +472,6 @@ bool Sema::is_assignable(const Type* dst, const Type* src) const {
     if (!dst || !src) return false;
     dst = dst->unqualified();
     src = src->strip_ref();
-    // Array-to-pointer decay for src when assigning to pointer
     if (auto* arr = dynamic_cast<const ArrayType*>(src->unqualified())) {
         src = types_.get_pointer_type(arr->element_type());
     } else {
@@ -172,9 +487,8 @@ bool Sema::is_assignable(const Type* dst, const Type* src) const {
         if (auto* sp = dynamic_cast<const PointerType*>(src)) {
             const Type* d_pt = dp->pointee();
             const Type* s_pt = sp->pointee();
-            // Cannot discard const qualifier
             if (s_pt->is_const() && !d_pt->is_const()) return false;
-            if (d_pt->is_void()) return true;  // T* -> void* / const void*
+            if (d_pt->is_void()) return true;
             return d_pt->unqualified() == s_pt->unqualified();
         }
     }
@@ -191,7 +505,6 @@ bool Sema::can_bind_reference(const ReferenceType* ref_type, const Expr& init_ex
     if (target->is_const()) {
         return is_assignable(dst_base, init_type);
     }
-    // Non-const reference requires modifiable lvalue of exact same base type
     if (!is_modifiable_lvalue(&init_expr)) {
         return false;
     }
@@ -226,33 +539,103 @@ bool Sema::is_modifiable_lvalue(const Expr* e) const {
     return !t->is_const() && !t->is_array();
 }
 
-void Sema::register_alias(const TypeAliasDecl& al) {
-    const Type* target = resolve_type_expr(al.target_type.get());
-    Symbol* sym = symbols_.declare(SymbolKind::TypeAlias, al.name, target, al.span);
-    if (!sym) {
-        diags_.error(al.span, "redeclaration of type alias '" + al.name + "'");
+void Sema::predeclare_namespaces(const std::vector<std::unique_ptr<NamespaceDecl>>& nss,
+                                 NamespaceScope* parent) {
+    for (const auto& ns : nss) {
+        NamespaceScope* child = get_or_create_child_ns(parent, ns->name);
+        predeclare_namespaces(ns->namespaces, child);
     }
 }
 
+void Sema::register_container(const std::vector<TypeAliasDecl>& aliases,
+                              const std::vector<UsingNamespaceDecl>& usings,
+                              const std::vector<std::unique_ptr<GlobalVarDecl>>& globals,
+                              const std::vector<std::unique_ptr<FunctionDecl>>& functions,
+                              const std::vector<std::unique_ptr<NamespaceDecl>>& sub_nss,
+                              NamespaceScope* scope) {
+    NamespaceScope* prev_ns = current_ns_;
+    current_ns_ = scope;
+
+    for (const auto& ud : usings) {
+        if (NamespaceScope* target =
+                resolve_namespace_path(ud.ns_parts, ud.is_global_qualified, ud.span)) {
+            scope->using_namespaces.push_back(target);
+        }
+    }
+    for (const auto& al : aliases) {
+        register_alias(al, scope);
+    }
+    for (const auto& gv : globals) {
+        register_global(*gv, scope);
+    }
+    for (const auto& fn : functions) {
+        register_function(*fn, scope);
+    }
+    for (const auto& sub : sub_nss) {
+        NamespaceScope* child = get_or_create_child_ns(scope, sub->name);
+        register_container(sub->aliases, sub->using_directives, sub->globals, sub->functions,
+                           sub->namespaces, child);
+    }
+
+    current_ns_ = prev_ns;
+}
+
+void Sema::analyze_namespace_bodies(const NamespaceDecl& ns, NamespaceScope* scope) {
+    NamespaceScope* prev_ns = current_ns_;
+    current_ns_ = scope;
+
+    for (const auto& fn : ns.functions) {
+        if (fn->body) {
+            analyze_function(*fn);
+        }
+    }
+    for (const auto& sub : ns.namespaces) {
+        NamespaceScope* child = get_or_create_child_ns(scope, sub->name);
+        analyze_namespace_bodies(*sub, child);
+    }
+
+    current_ns_ = prev_ns;
+}
+
 bool Sema::analyze(TranslationUnit& tu) {
-    for (const auto& al : tu.aliases) {
-        register_alias(al);
-    }
-    for (auto& gv : tu.globals) {
-        register_global(*gv);
-    }
-    for (auto& fn : tu.functions) {
-        register_function(*fn);
-    }
+    predeclare_namespaces(tu.namespaces, root_ns_.get());
+    register_container(tu.aliases, tu.using_directives, tu.globals, tu.functions, tu.namespaces,
+                       root_ns_.get());
+
+    current_ns_ = root_ns_.get();
     for (auto& fn : tu.functions) {
         if (fn->body) {
             analyze_function(*fn);
         }
     }
+    for (const auto& ns : tu.namespaces) {
+        NamespaceScope* child = get_or_create_child_ns(root_ns_.get(), ns->name);
+        analyze_namespace_bodies(*ns, child);
+    }
     return !diags_.has_errors();
 }
 
-void Sema::register_global(GlobalVarDecl& gv) {
+void Sema::register_alias(const TypeAliasDecl& al, NamespaceScope* ns_scope) {
+    const Type* target = resolve_type_expr(al.target_type.get());
+    if (ns_scope) {
+        if (ns_scope->symbols.count(al.name)) {
+            diags_.error(al.span, "redeclaration of type alias '" + al.name + "'");
+            return;
+        }
+        auto sym =
+            std::make_unique<Symbol>(Symbol{SymbolKind::TypeAlias, al.name, target, al.span,
+                                            nullptr, false, {}});
+        ns_scope->symbols.emplace(al.name, sym.get());
+        global_sym_arena_.push_back(std::move(sym));
+    } else {
+        Symbol* sym = symbols_.declare(SymbolKind::TypeAlias, al.name, target, al.span);
+        if (!sym) {
+            diags_.error(al.span, "redeclaration of type alias '" + al.name + "'");
+        }
+    }
+}
+
+void Sema::register_global(GlobalVarDecl& gv, NamespaceScope* ns_scope) {
     const Type* var_type = nullptr;
     if (auto* arr_expr = dynamic_cast<ArrayTypeExpr*>(gv.type.get())) {
         if (!arr_expr->size.has_value()) {
@@ -307,24 +690,26 @@ void Sema::register_global(GlobalVarDecl& gv) {
         }
     }
 
-    gv.mangled_name = gv.is_extern_c ? gv.name : ("_ZGV" + std::to_string(gv.name.size()) + gv.name);
-    Symbol* sym = symbols_.declare(SymbolKind::Variable, gv.name, var_type, gv.span);
-    if (!sym) {
+    gv.mangled_name = Mangler::mangle_global(gv.namespace_path, gv.name, gv.is_extern_c);
+    if (ns_scope->symbols.count(gv.name)) {
         diags_.error(gv.span, "redeclaration of global '" + gv.name + "'");
         return;
     }
-    sym->is_global = true;
-    sym->mangled_name = gv.mangled_name;
-    gv.resolved_symbol = sym;
+    auto sym = std::make_unique<Symbol>(
+        Symbol{SymbolKind::Variable, gv.name, var_type, gv.span, nullptr, true, gv.mangled_name});
+    Symbol* ptr = sym.get();
+    global_sym_arena_.push_back(std::move(sym));
+    ns_scope->symbols.emplace(gv.name, ptr);
+    gv.resolved_symbol = ptr;
 }
 
-void Sema::register_function(FunctionDecl& fn) {
+void Sema::register_function(FunctionDecl& fn, NamespaceScope* ns_scope) {
     const Type* ret_type = resolve_type_expr(fn.return_type.get());
     std::vector<const Type*> param_types;
     param_types.reserve(fn.params.size());
-    for (const auto& p : fn.params) {
+    bool seen_default = false;
+    for (auto& p : fn.params) {
         const Type* pt = nullptr;
-        // Parameter arrays `T a[]` or `T a[N]` decay to `T*`
         if (auto* arr = dynamic_cast<const ArrayTypeExpr*>(p.type.get())) {
             const Type* elem = resolve_type_expr(arr->element.get());
             pt = types_.get_pointer_type(elem);
@@ -338,38 +723,62 @@ void Sema::register_function(FunctionDecl& fn) {
             diags_.error(p.span, "parameter cannot have type 'void'");
             pt = types_.error_type();
         }
+        if (p.default_value) {
+            seen_default = true;
+            const Type* dt = analyze_expr(*p.default_value);
+            if (!is_assignable(pt, dt)) {
+                diags_.error(p.default_value->span,
+                             "cannot convert default argument from '" + dt->to_string() +
+                                 "' to '" + pt->to_string() + "'");
+            }
+        } else if (seen_default) {
+            diags_.error(p.span, "missing default argument on parameter '" + p.name + "'");
+        }
         param_types.push_back(pt);
     }
 
     const FunctionType* fn_type =
-        types_.get_function_type(ret_type, std::move(param_types), fn.is_variadic);
+        types_.get_function_type(ret_type, param_types, fn.is_variadic);
     fn.resolved_type = fn_type;
-    fn.mangled_name = make_mangled_name(fn);
+    fn.mangled_name = Mangler::mangle_function(fn.namespace_path, fn.name, param_types,
+                                               fn.is_extern_c, fn.is_variadic);
 
-    Symbol* existing = symbols_.lookup_current_scope(fn.name);
-    if (existing) {
-        if (existing->kind != SymbolKind::Function) {
-            diags_.error(fn.span, "redefinition of '" + fn.name + "' as different kind of symbol");
-            return;
-        }
-        if (existing->type != fn_type) {
-            diags_.error(fn.span, "conflicting types for function '" + fn.name + "'");
-            diags_.note(existing->decl_span, "previous declaration is here");
-            return;
-        }
-        if (fn.body && existing->func_decl && existing->func_decl->body) {
-            diags_.error(fn.span, "redefinition of function '" + fn.name + "'");
-            diags_.note(existing->decl_span, "previous definition is here");
-            return;
-        }
-        if (fn.body && existing->func_decl && !existing->func_decl->body) {
-            existing->func_decl = &fn;
-            existing->decl_span = fn.span;
-        }
+    if (ns_scope->symbols.count(fn.name)) {
+        diags_.error(fn.span, "redefinition of '" + fn.name + "' as different kind of symbol");
         return;
     }
 
-    symbols_.declare(SymbolKind::Function, fn.name, fn_type, fn.span, &fn);
+    auto& candidates = ns_scope->overloads[fn.name];
+    for (FunctionDecl*& existing : candidates) {
+        const auto* ex_type = dynamic_cast<const FunctionType*>(existing->resolved_type);
+        if (!ex_type) continue;
+        // Same parameter list (overload signature check)
+        if (ex_type->params() == fn_type->params() &&
+            ex_type->is_variadic() == fn_type->is_variadic()) {
+            if (ex_type->return_type() != fn_type->return_type()) {
+                diags_.error(fn.span, "functions that differ only in return type cannot be overloaded");
+                diags_.note(existing->span, "previous declaration is here");
+                return;
+            }
+            if (fn.body && existing->body) {
+                diags_.error(fn.span, "redefinition of function '" + fn.name + "'");
+                diags_.note(existing->span, "previous definition is here");
+                return;
+            }
+            if (fn.body && !existing->body) {
+                // Carry over any default arguments from the forward declaration
+                for (size_t i = 0; i < fn.params.size(); ++i) {
+                    if (!fn.params[i].default_value && existing->params[i].default_value) {
+                        fn.params[i].default_value = std::move(existing->params[i].default_value);
+                    }
+                }
+                existing = &fn;
+            }
+            return;
+        }
+    }
+
+    candidates.push_back(&fn);
 }
 
 void Sema::analyze_function(FunctionDecl& fn) {
@@ -380,6 +789,7 @@ void Sema::analyze_function(FunctionDecl& fn) {
     current_function_name_ = fn.name;
 
     symbols_.push_scope();
+    block_using_stack_.emplace_back();
     for (size_t i = 0; i < fn.params.size(); ++i) {
         auto& p = fn.params[i];
         const Type* pt = fn_type->params()[i];
@@ -396,6 +806,7 @@ void Sema::analyze_function(FunctionDecl& fn) {
         analyze_block(*fn.body, false);
     }
 
+    block_using_stack_.pop_back();
     symbols_.pop_scope();
     current_return_type_ = nullptr;
     current_function_name_.clear();
@@ -404,11 +815,13 @@ void Sema::analyze_function(FunctionDecl& fn) {
 void Sema::analyze_block(BlockStmt& block, bool push_new_scope) {
     if (push_new_scope) {
         symbols_.push_scope();
+        block_using_stack_.emplace_back();
     }
     for (auto& st : block.stmts) {
         analyze_stmt(*st);
     }
     if (push_new_scope) {
+        block_using_stack_.pop_back();
         symbols_.pop_scope();
     }
 }
@@ -417,7 +830,12 @@ void Sema::analyze_stmt(Stmt& stmt) {
     if (auto* b = dynamic_cast<BlockStmt*>(&stmt)) {
         analyze_block(*b, true);
     } else if (auto* al = dynamic_cast<TypeAliasStmt*>(&stmt)) {
-        register_alias(al->alias);
+        register_alias(al->alias, nullptr);
+    } else if (auto* us = dynamic_cast<UsingNamespaceStmt*>(&stmt)) {
+        if (NamespaceScope* target = resolve_namespace_path(
+                us->directive.ns_parts, us->directive.is_global_qualified, us->span)) {
+            block_using_stack_.back().push_back(target);
+        }
     } else if (auto* v = dynamic_cast<VarDeclStmt*>(&stmt)) {
         analyze_var_decl(*v);
     } else if (auto* e = dynamic_cast<ExprStmt*>(&stmt)) {
@@ -456,6 +874,7 @@ void Sema::analyze_stmt(Stmt& stmt) {
         }
     } else if (auto* f = dynamic_cast<ForStmt*>(&stmt)) {
         symbols_.push_scope();
+        block_using_stack_.emplace_back();
         if (f->init) {
             analyze_stmt(*f->init);
         }
@@ -473,6 +892,7 @@ void Sema::analyze_stmt(Stmt& stmt) {
         analyze_stmt(*f->body);
         --continue_depth_;
         --break_depth_;
+        block_using_stack_.pop_back();
         symbols_.pop_scope();
     } else if (auto* sw = dynamic_cast<SwitchStmt*>(&stmt)) {
         const Type* ct = analyze_expr(*sw->cond);
@@ -483,6 +903,7 @@ void Sema::analyze_stmt(Stmt& stmt) {
         bool seen_default = false;
         ++break_depth_;
         symbols_.push_scope();
+        block_using_stack_.emplace_back();
         for (auto& c : sw->cases) {
             if (c.value.has_value()) {
                 if (std::find(seen_cases.begin(), seen_cases.end(), *c.value) != seen_cases.end()) {
@@ -500,6 +921,7 @@ void Sema::analyze_stmt(Stmt& stmt) {
                 analyze_stmt(*st);
             }
         }
+        block_using_stack_.pop_back();
         symbols_.pop_scope();
         --break_depth_;
     } else if (auto* br = dynamic_cast<BreakStmt*>(&stmt)) {
@@ -542,7 +964,6 @@ void Sema::analyze_stmt(Stmt& stmt) {
 void Sema::analyze_var_decl(VarDeclStmt& decl) {
     for (auto& item : decl.items) {
         const Type* var_type = nullptr;
-        // Support unsized array `T a[] = { ... };`
         if (auto* arr_expr = dynamic_cast<ArrayTypeExpr*>(item.type.get())) {
             if (!arr_expr->size.has_value()) {
                 auto* ilist = dynamic_cast<InitListExpr*>(item.init.get());
@@ -661,7 +1082,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
         return expr.resolved_type;
     }
     if (auto* id = dynamic_cast<IdentifierExpr*>(&expr)) {
-        Symbol* sym = symbols_.lookup(id->name);
+        Symbol* sym = lookup_symbol(id->ns_parts, id->is_global_qualified, id->name);
         if (!sym) {
             diags_.error(id->span, "use of undeclared identifier '" + id->name + "'");
             expr.resolved_type = types_.error_type();
@@ -779,7 +1200,8 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     expr.resolved_type = types_.error_type();
                 } else {
                     expr.resolved_type =
-                        (base->is_integer() && integer_rank(base->kind()) < integer_rank(TypeKind::Int))
+                        (base->is_integer() &&
+                         integer_rank(base->kind()) < integer_rank(TypeKind::Int))
                             ? types_.int_type()
                             : base;
                 }
@@ -825,7 +1247,8 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     return expr.resolved_type;
                 }
                 if (!base->is_arithmetic()) {
-                    diags_.error(u->operand->span, "increment/decrement requires arithmetic or pointer");
+                    diags_.error(u->operand->span,
+                                 "increment/decrement requires arithmetic or pointer");
                     expr.resolved_type = types_.error_type();
                 } else {
                     expr.resolved_type = base;
@@ -1074,63 +1497,33 @@ const Type* Sema::analyze_expr(Expr& expr) {
             arg_types.push_back(at);
         }
 
-        if (c->callee_name.empty()) {
+        const auto* id_callee = dynamic_cast<const IdentifierExpr*>(c->callee.get());
+        if (!id_callee || id_callee->name.empty()) {
             diags_.error(c->span, "called object is not a function");
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
-        Symbol* sym = symbols_.lookup(c->callee_name);
-        if (!sym) {
-            diags_.error(c->span, "call to undeclared function '" + c->callee_name + "'");
+
+        auto candidates = collect_overload_candidates(
+            id_callee->ns_parts, id_callee->is_global_qualified, id_callee->name);
+        if (candidates.empty()) {
+            diags_.error(c->span, "call to undeclared function '" + id_callee->name + "'");
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
-        if (sym->kind != SymbolKind::Function || !sym->func_decl) {
-            diags_.error(c->span, "'" + c->callee_name + "' is not a function");
+        if (arg_error) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
-        const auto* fn_type = dynamic_cast<const FunctionType*>(sym->type);
-        if (!fn_type) {
+
+        FunctionDecl* chosen =
+            resolve_overload(candidates, c->args, arg_types, c->span, id_callee->name);
+        if (!chosen) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
-        bool too_few = c->args.size() < fn_type->params().size();
-        bool wrong_exact = !fn_type->is_variadic() && c->args.size() != fn_type->params().size();
-        if (too_few || wrong_exact) {
-            diags_.error(c->span, "no matching function for call to '" + c->callee_name +
-                                      "': expected " + std::to_string(fn_type->params().size()) +
-                                      (fn_type->is_variadic() ? "+" : "") + " arguments, got " +
-                                      std::to_string(c->args.size()));
-            expr.resolved_type = types_.error_type();
-            return expr.resolved_type;
-        }
-        if (!arg_error) {
-            for (size_t i = 0; i < fn_type->params().size(); ++i) {
-                const Type* pt = fn_type->params()[i];
-                if (auto* ref = dynamic_cast<const ReferenceType*>(pt)) {
-                    if (!can_bind_reference(ref, *c->args[i], arg_types[i])) {
-                        diags_.error(c->args[i]->span,
-                                     "cannot bind reference parameter " + std::to_string(i + 1) +
-                                         " of type '" + ref->to_string() + "' to '" +
-                                         arg_types[i]->to_string() + "'");
-                    }
-                } else if (!is_assignable(pt, arg_types[i])) {
-                    diags_.error(c->args[i]->span,
-                                 "cannot convert argument " + std::to_string(i + 1) + " from '" +
-                                     arg_types[i]->to_string() + "' to '" + pt->to_string() + "'");
-                }
-            }
-            for (size_t i = fn_type->params().size(); i < c->args.size(); ++i) {
-                const Type* dt = decay_type(arg_types[i]);
-                if (!dt->is_scalar()) {
-                    diags_.error(c->args[i]->span,
-                                 "cannot pass non-scalar variadic argument of type '" +
-                                     arg_types[i]->to_string() + "'");
-                }
-            }
-        }
-        c->resolved_callee = sym->func_decl;
+        const auto* fn_type = dynamic_cast<const FunctionType*>(chosen->resolved_type);
+        c->resolved_callee = chosen;
         expr.resolved_type = fn_type->return_type();
         return expr.resolved_type;
     }

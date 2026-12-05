@@ -9,6 +9,7 @@
 #include "lex/lexer.hpp"
 #include "parse/parser.hpp"
 #include "preprocess/preprocessor.hpp"
+#include "sema/mangler.hpp"
 #include "sema/sema.hpp"
 
 #include <sstream>
@@ -147,7 +148,7 @@ CPPC_TEST(ir_builder_and_verifier) {
     std::string err;
     CPPC_ASSERT(IRVerifier::verify(mod, &err));
     std::string ir_text = IRPrinter::to_string(mod);
-    CPPC_ASSERT(ir_text.find("define i32 @_Z3fib") != std::string::npos);
+    CPPC_ASSERT(ir_text.find("define i32 @_Z3fibi") != std::string::npos);
     CPPC_ASSERT(ir_text.find("define i32 @main") != std::string::npos);
 }
 
@@ -371,6 +372,43 @@ CPPC_TEST(sema_switch_and_globals) {
         CPPC_ASSERT(!sema.analyze(*tu));
         CPPC_ASSERT(diags.error_count() >= 2u);
     }
+}
+
+CPPC_TEST(mangler_names_and_overloads) {
+    TypeArena arena;
+    CPPC_ASSERT_EQ(Mangler::mangle_function({}, "main", {}, false), std::string("main"));
+    CPPC_ASSERT_EQ(Mangler::mangle_function({}, "printf", {arena.get_pointer_type(arena.char_type())},
+                                            true, true),
+                   std::string("printf"));
+    CPPC_ASSERT_EQ(Mangler::mangle_function({}, "foo", {}, false), std::string("_Z3foov"));
+    CPPC_ASSERT_EQ(Mangler::mangle_function({"math", "vec"}, "dot",
+                                            {arena.double_type(), arena.double_type()}, false),
+                   std::string("_ZN4math3vec3dotEdd"));
+    CPPC_ASSERT_EQ(Mangler::mangle_global({"a", "b"}, "val", false), std::string("_ZN1a1b3valE"));
+}
+
+CPPC_TEST(sema_namespaces_and_overloads) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file("ns_ok.cpp",
+                                      "namespace a::b {\n"
+                                      "  using num = int;\n"
+                                      "  num f(num x) { return x + 1; }\n"
+                                      "  double f(double x) { return x * 2.0; }\n"
+                                      "}\n"
+                                      "int main() {\n"
+                                      "  using namespace a::b;\n"
+                                      "  num v = f(4);\n"
+                                      "  double d = a::b::f(2.5);\n"
+                                      "  return v + (int)d;\n"
+                                      "}\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    TypeArena types;
+    Sema sema(types, diags);
+    CPPC_ASSERT(sema.analyze(*tu));
+    CPPC_ASSERT(!diags.has_errors());
 }
 
 int main() {

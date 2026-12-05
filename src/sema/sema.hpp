@@ -5,9 +5,21 @@
 #include "sema/symbol_table.hpp"
 #include "sema/type.hpp"
 
+#include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace cppc {
+
+struct NamespaceScope {
+    std::string name;
+    NamespaceScope* parent = nullptr;
+    std::unordered_map<std::string, std::unique_ptr<NamespaceScope>> children;
+    std::unordered_map<std::string, Symbol*> symbols;
+    std::unordered_map<std::string, std::vector<FunctionDecl*>> overloads;
+    std::vector<NamespaceScope*> using_namespaces;
+};
 
 class Sema {
 public:
@@ -25,9 +37,34 @@ private:
     bool is_lvalue(const Expr* e) const;
     bool is_modifiable_lvalue(const Expr* e) const;
 
-    void register_alias(const TypeAliasDecl& al);
-    void register_global(GlobalVarDecl& gv);
-    void register_function(FunctionDecl& fn);
+    NamespaceScope* get_or_create_child_ns(NamespaceScope* parent, const std::string& name);
+    NamespaceScope* resolve_namespace_path(const std::vector<std::string>& parts,
+                                           bool is_global_qualified, SourceSpan err_span);
+    NamespaceScope* find_qualified_namespace(const std::vector<std::string>& ns_parts,
+                                             bool is_global_qualified) const;
+    Symbol* lookup_symbol(const std::vector<std::string>& ns_parts, bool is_global_qualified,
+                          const std::string& name);
+    std::vector<FunctionDecl*> collect_overload_candidates(
+        const std::vector<std::string>& ns_parts, bool is_global_qualified,
+        const std::string& name);
+    FunctionDecl* resolve_overload(const std::vector<FunctionDecl*>& candidates,
+                                   const std::vector<std::unique_ptr<Expr>>& args,
+                                   const std::vector<const Type*>& arg_types,
+                                   SourceSpan call_span, const std::string& callee_name);
+
+    void predeclare_namespaces(const std::vector<std::unique_ptr<NamespaceDecl>>& nss,
+                               NamespaceScope* parent);
+    void register_container(const std::vector<TypeAliasDecl>& aliases,
+                            const std::vector<UsingNamespaceDecl>& usings,
+                            const std::vector<std::unique_ptr<GlobalVarDecl>>& globals,
+                            const std::vector<std::unique_ptr<FunctionDecl>>& functions,
+                            const std::vector<std::unique_ptr<NamespaceDecl>>& sub_nss,
+                            NamespaceScope* scope);
+    void analyze_namespace_bodies(const NamespaceDecl& ns, NamespaceScope* scope);
+
+    void register_alias(const TypeAliasDecl& al, NamespaceScope* ns_scope);
+    void register_global(GlobalVarDecl& gv, NamespaceScope* ns_scope);
+    void register_function(FunctionDecl& fn, NamespaceScope* ns_scope);
     void analyze_function(FunctionDecl& fn);
 
     void analyze_stmt(Stmt& stmt);
@@ -35,11 +72,14 @@ private:
     void analyze_var_decl(VarDeclStmt& decl);
     const Type* analyze_expr(Expr& expr);
 
-    static std::string make_mangled_name(const FunctionDecl& fn);
-
     TypeArena& types_;
     DiagnosticEngine& diags_;
     SymbolTable symbols_;
+    std::vector<std::unique_ptr<Symbol>> global_sym_arena_;
+
+    std::unique_ptr<NamespaceScope> root_ns_;
+    NamespaceScope* current_ns_ = nullptr;
+    std::vector<std::vector<NamespaceScope*>> block_using_stack_;
 
     const Type* current_return_type_ = nullptr;
     std::string current_function_name_;

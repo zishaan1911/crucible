@@ -14,6 +14,7 @@ add_library(cppc_lib STATIC
     src/parse/parser.cpp
     src/sema/type.cpp
     src/sema/symbol_table.cpp
+    src/sema/mangler.cpp
     src/sema/sema.cpp
     src/ir/ir.cpp
     src/ir/ir_builder.cpp
