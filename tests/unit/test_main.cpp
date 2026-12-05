@@ -411,6 +411,47 @@ CPPC_TEST(sema_namespaces_and_overloads) {
     CPPC_ASSERT(!diags.has_errors());
 }
 
+CPPC_TEST(struct_layout_and_padding) {
+    TypeArena arena;
+    StructType* st = arena.create_struct_type("Padded", {}, false);
+    st->fields().push_back(FieldInfo{"a", arena.char_type(), 0, Access::Public});
+    st->fields().push_back(FieldInfo{"b", arena.int_type(), 0, Access::Public});
+    st->fields().push_back(FieldInfo{"c", arena.char_type(), 0, Access::Public});
+    st->fields().push_back(FieldInfo{"d", arena.double_type(), 0, Access::Public});
+    st->compute_layout();
+    // a@0(1), pad(3), b@4(4), c@8(1), pad(7), d@16(8) => size 24, align 8
+    CPPC_ASSERT_EQ(st->fields()[0].offset, 0u);
+    CPPC_ASSERT_EQ(st->fields()[1].offset, 4u);
+    CPPC_ASSERT_EQ(st->fields()[2].offset, 8u);
+    CPPC_ASSERT_EQ(st->fields()[3].offset, 16u);
+    CPPC_ASSERT_EQ(st->size_bytes(), 24u);
+    CPPC_ASSERT_EQ(st->align_bytes(), 8u);
+}
+
+CPPC_TEST(sema_class_access_control) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file("cls_bad.cpp",
+                                      "class Box {\n"
+                                      "  int secret;\n"
+                                      "public:\n"
+                                      "  Box(int s) : secret(s) {}\n"
+                                      "  int get() const { return secret; }\n"
+                                      "};\n"
+                                      "int main() {\n"
+                                      "  const Box b(5);\n"
+                                      "  int x = b.get();\n"
+                                      "  return b.secret + x;\n"
+                                      "}\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    TypeArena types;
+    Sema sema(types, diags);
+    CPPC_ASSERT(!sema.analyze(*tu));
+    CPPC_ASSERT_EQ(diags.error_count(), 1u);
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }
