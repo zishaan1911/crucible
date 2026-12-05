@@ -1687,7 +1687,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 }
             }
         }
-        expr.resolved_type = types_.pointer_to(et);
+        expr.resolved_type = types_.get_pointer_type(et);
         return expr.resolved_type;
     }
     if (auto* de = dynamic_cast<DeleteExpr*>(&expr)) {
