@@ -92,6 +92,10 @@ void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
             printer.depth_ = 1;
         }
     }
+    for (const auto& ed : tu.enums) {
+        printer.indent();
+        os << "EnumDecl " << (ed->is_scoped ? "class " : "") << ed->name << "\n";
+    }
     for (const auto& st : tu.structs) {
         printer.print_struct(*st);
     }
@@ -140,6 +144,10 @@ void ASTPrinter::print_type(const TypeExpr* t) {
     }
     if (auto* rt = dynamic_cast<const ResolvedTypeExpr*>(t)) {
         os_ << (rt->resolved ? rt->resolved->to_string() : "<resolved>");
+        return;
+    }
+    if (dynamic_cast<const AutoTypeExpr*>(t)) {
+        os_ << "auto";
         return;
     }
     if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
@@ -237,6 +245,10 @@ void ASTPrinter::print_namespace(const NamespaceDecl& ns) {
         os_ << "GlobalVarDecl ";
         print_type(gv->type.get());
         os_ << " " << gv->name << "\n";
+    }
+    for (const auto& ed : ns.enums) {
+        indent();
+        os_ << "EnumDecl " << (ed->is_scoped ? "class " : "") << ed->name << "\n";
     }
     for (const auto& st : ns.structs) {
         print_struct(*st);
@@ -355,6 +367,14 @@ void ASTPrinter::print_stmt(const Stmt& s) {
         if (f->cond) print_expr(*f->cond);
         if (f->step) print_expr(*f->step);
         print_stmt(*f->body);
+        --depth_;
+    } else if (auto* rf = dynamic_cast<const RangeForStmt*>(&s)) {
+        os_ << "RangeForStmt ";
+        print_type(rf->var_type.get());
+        os_ << " " << rf->var_name << "\n";
+        ++depth_;
+        print_expr(*rf->range_expr);
+        print_stmt(*rf->body);
         --depth_;
     } else if (dynamic_cast<const BreakStmt*>(&s)) {
         os_ << "BreakStmt\n";
@@ -496,6 +516,13 @@ void ASTPrinter::print_expr(const Expr& e) {
             print_expr(*el);
         }
         --depth_;
+    } else if (auto* lam = dynamic_cast<const LambdaExpr*>(&e)) {
+        os_ << "LambdaExpr\n";
+        if (lam->body) {
+            ++depth_;
+            print_stmt(*lam->body);
+            --depth_;
+        }
     } else {
         os_ << "<unknown-expr>\n";
     }
