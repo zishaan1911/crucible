@@ -159,6 +159,22 @@ void StructType::compute_layout() {
     is_complete_ = true;
 }
 
+std::string EnumType::to_string() const {
+    if (ns_path_.empty()) return name_;
+    std::string out;
+    for (const auto& ns : ns_path_) {
+        out += ns + "::";
+    }
+    return out + name_;
+}
+
+std::optional<int64_t> EnumType::find_enumerator(const std::string& name) const {
+    for (const auto& [ename, val] : enumerators_) {
+        if (ename == name) return val;
+    }
+    return std::nullopt;
+}
+
 TypeArena::TypeArena()
     : error_(std::make_unique<BuiltinType>(TypeKind::Error)),
       void_(std::make_unique<BuiltinType>(TypeKind::Void)),
@@ -250,6 +266,15 @@ StructType* TypeArena::create_struct_type(std::string name, std::vector<std::str
     auto created = std::make_unique<StructType>(std::move(name), std::move(ns_path), is_class);
     StructType* ptr = created.get();
     struct_types_.push_back(std::move(created));
+    return ptr;
+}
+
+EnumType* TypeArena::create_enum_type(std::string name, std::vector<std::string> ns_path,
+                                       bool is_scoped, const Type* underlying) {
+    auto created = std::make_unique<EnumType>(std::move(name), std::move(ns_path), is_scoped,
+                                            underlying ? underlying : int_type());
+    EnumType* ptr = created.get();
+    enum_types_.push_back(std::move(created));
     return ptr;
 }
 
