@@ -321,6 +321,58 @@ CPPC_TEST(sema_const_refs_and_pointers) {
     }
 }
 
+CPPC_TEST(sema_switch_and_globals) {
+    // Valid globals, string literal, switch/case
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file("sw_ok.cpp",
+                                          "extern \"C\" int printf(const char* f, ...);\n"
+                                          "int g_count = 3;\n"
+                                          "const char* g_msg = \"hi\";\n"
+                                          "int main() {\n"
+                                          "  switch (g_count) {\n"
+                                          "    case 1: return 10;\n"
+                                          "    case 3: printf(\"%s\", g_msg); break;\n"
+                                          "    default: return 0;\n"
+                                          "  }\n"
+                                          "  return 1;\n"
+                                          "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(sema.analyze(*tu));
+
+        IRBuilder builder;
+        IRModule mod = builder.build(*tu);
+        std::string err;
+        CPPC_ASSERT(IRVerifier::verify(mod, &err));
+    }
+
+    // Invalid: duplicate case, continue outside loop inside switch
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file("sw_bad.cpp",
+                                          "int main() {\n"
+                                          "  switch (1) {\n"
+                                          "    case 1: continue;\n"
+                                          "    case 1: break;\n"
+                                          "  }\n"
+                                          "  return 0;\n"
+                                          "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT(diags.error_count() >= 2u);
+    }
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }
