@@ -45,9 +45,15 @@ struct BuiltinTypeExpr : TypeExpr {
 };
 
 struct NamedTypeExpr : TypeExpr {
+    std::vector<std::string> ns_parts;
+    bool is_global_qualified = false;
     std::string name;
 
-    NamedTypeExpr(SourceSpan s, std::string n) : name(std::move(n)) { span = s; }
+    NamedTypeExpr(SourceSpan s, std::string n, std::vector<std::string> ns = {},
+                  bool global_qual = false)
+        : ns_parts(std::move(ns)), is_global_qualified(global_qual), name(std::move(n)) {
+        span = s;
+    }
 };
 
 struct QualTypeExpr : TypeExpr {
@@ -137,10 +143,16 @@ struct NullptrExpr : Expr {
 };
 
 struct IdentifierExpr : Expr {
+    std::vector<std::string> ns_parts;
+    bool is_global_qualified = false;
     std::string name;
     Symbol* resolved_symbol = nullptr;
 
-    IdentifierExpr(SourceSpan s, std::string n) : name(std::move(n)) { span = s; }
+    IdentifierExpr(SourceSpan s, std::string n, std::vector<std::string> ns = {},
+                   bool global_qual = false)
+        : ns_parts(std::move(ns)), is_global_qualified(global_qual), name(std::move(n)) {
+        span = s;
+    }
 };
 
 enum class UnaryOp {
@@ -323,6 +335,20 @@ struct TypeAliasStmt : Stmt {
     TypeAliasStmt(SourceSpan s, TypeAliasDecl a) : alias(std::move(a)) { span = s; }
 };
 
+struct UsingNamespaceDecl {
+    SourceSpan span{};
+    std::vector<std::string> ns_parts;
+    bool is_global_qualified = false;
+};
+
+struct UsingNamespaceStmt : Stmt {
+    UsingNamespaceDecl directive;
+
+    UsingNamespaceStmt(SourceSpan s, UsingNamespaceDecl d) : directive(std::move(d)) {
+        span = s;
+    }
+};
+
 struct ExprStmt : Stmt {
     std::unique_ptr<Expr> expr;  // nullptr for empty ';' statement
 
@@ -412,6 +438,7 @@ struct ParamDecl {
     SourceSpan span{};
     std::unique_ptr<TypeExpr> type;
     std::string name;
+    std::unique_ptr<Expr> default_value;
     Symbol* resolved_symbol = nullptr;
 };
 
@@ -423,6 +450,7 @@ struct FunctionDecl {
     std::unique_ptr<BlockStmt> body;  // nullptr for forward declaration / prototype
     bool is_extern_c = false;
     bool is_variadic = false;
+    std::vector<std::string> namespace_path;
     const Type* resolved_type = nullptr;
     std::string mangled_name;
 };
@@ -433,14 +461,27 @@ struct GlobalVarDecl {
     std::string name;
     std::unique_ptr<Expr> init;
     bool is_extern_c = false;
+    std::vector<std::string> namespace_path;
     Symbol* resolved_symbol = nullptr;
     std::string mangled_name;
 };
 
-struct TranslationUnit {
+struct NamespaceDecl {
+    SourceSpan span{};
+    std::string name;
     std::vector<TypeAliasDecl> aliases;
+    std::vector<UsingNamespaceDecl> using_directives;
     std::vector<std::unique_ptr<GlobalVarDecl>> globals;
     std::vector<std::unique_ptr<FunctionDecl>> functions;
+    std::vector<std::unique_ptr<NamespaceDecl>> namespaces;
+};
+
+struct TranslationUnit {
+    std::vector<TypeAliasDecl> aliases;
+    std::vector<UsingNamespaceDecl> using_directives;
+    std::vector<std::unique_ptr<GlobalVarDecl>> globals;
+    std::vector<std::unique_ptr<FunctionDecl>> functions;
+    std::vector<std::unique_ptr<NamespaceDecl>> namespaces;
 };
 
 }  // namespace cppc
