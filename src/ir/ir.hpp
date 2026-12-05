@@ -98,6 +98,7 @@ struct Operand {
 enum class Opcode {
     // Memory
     Alloca,
+    GlobalAddr,
     Load,
     Store,
 
@@ -175,7 +176,9 @@ struct Instruction {
     std::vector<Operand> operands;
     uint32_t alloc_size = 0;           // For Alloca
     uint32_t alloc_align = 0;          // For Alloca
+    std::string symbol_name;           // For GlobalAddr
     std::string callee_name;           // For Call
+    bool is_variadic = false;          // For Call
     int32_t target_true = -1;          // For Br / CondBr
     int32_t target_false = -1;         // For CondBr
 
@@ -209,7 +212,23 @@ struct IRFunction {
     uint32_t add_block(std::string label);
 };
 
+struct IRGlobal {
+    std::string name;
+    uint32_t size_bytes = 0;
+    uint32_t align_bytes = 1;
+    bool is_zero_init = true;
+    std::vector<uint8_t> init_bytes;
+    std::string init_str_label;
+};
+
+struct IRStringLiteral {
+    std::string label;
+    std::string value;
+};
+
 struct IRModule {
+    std::vector<IRStringLiteral> strings;
+    std::vector<IRGlobal> globals;
     std::vector<IRFunction> functions;
 };
 
