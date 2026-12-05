@@ -32,6 +32,7 @@ enum class TypeKind {
     Reference,
     Array,
     Const,
+    Enum,
     Struct,
     Function,
 };
@@ -58,6 +59,7 @@ public:
     bool is_pointer() const { return unqualified()->kind() == TypeKind::Pointer; }
     bool is_reference() const { return kind() == TypeKind::Reference; }
     bool is_array() const { return unqualified()->kind() == TypeKind::Array; }
+    bool is_enum() const { return unqualified()->kind() == TypeKind::Enum; }
     bool is_struct() const { return unqualified()->kind() == TypeKind::Struct; }
 
     bool is_integer() const {
@@ -108,7 +110,7 @@ public:
 
     bool is_integral() const { return is_integer(); }
     bool is_arithmetic() const { return is_integer() || is_floating(); }
-    bool is_scalar() const { return is_arithmetic() || is_pointer() || is_nullptr(); }
+    bool is_scalar() const { return is_arithmetic() || is_pointer() || is_nullptr() || is_enum(); }
 };
 
 class BuiltinType : public Type {
@@ -304,6 +306,39 @@ private:
     std::vector<std::optional<int64_t>> template_nontype_args_;
 };
 
+class EnumType : public Type {
+public:
+    EnumType(std::string name, std::vector<std::string> ns_path, bool is_scoped,
+             const Type* underlying)
+        : name_(std::move(name)),
+          ns_path_(std::move(ns_path)),
+          is_scoped_(is_scoped),
+          underlying_(underlying) {}
+
+    TypeKind kind() const override { return TypeKind::Enum; }
+    std::string to_string() const override;
+    uint32_t size_bytes() const override { return underlying_ ? underlying_->size_bytes() : 4; }
+    uint32_t align_bytes() const override { return underlying_ ? underlying_->align_bytes() : 4; }
+
+    const std::string& name() const { return name_; }
+    const std::vector<std::string>& ns_path() const { return ns_path_; }
+    bool is_scoped() const { return is_scoped_; }
+    const Type* underlying() const { return underlying_; }
+    const std::vector<std::pair<std::string, int64_t>>& enumerators() const { return enumerators_; }
+
+    void add_enumerator(std::string name, int64_t value) {
+        enumerators_.emplace_back(std::move(name), value);
+    }
+    std::optional<int64_t> find_enumerator(const std::string& name) const;
+
+private:
+    std::string name_;
+    std::vector<std::string> ns_path_;
+    bool is_scoped_ = false;
+    const Type* underlying_ = nullptr;
+    std::vector<std::pair<std::string, int64_t>> enumerators_;
+};
+
 class TypeArena {
 public:
     TypeArena();
@@ -332,6 +367,8 @@ public:
                                           bool is_variadic = false);
     StructType* create_struct_type(std::string name, std::vector<std::string> ns_path,
                                    bool is_class);
+    EnumType* create_enum_type(std::string name, std::vector<std::string> ns_path, bool is_scoped,
+                               const Type* underlying);
 
 private:
     std::unique_ptr<BuiltinType> error_;
@@ -356,6 +393,7 @@ private:
     std::vector<std::unique_ptr<ArrayType>> arr_types_;
     std::vector<std::unique_ptr<FunctionType>> fn_types_;
     std::vector<std::unique_ptr<StructType>> struct_types_;
+    std::vector<std::unique_ptr<EnumType>> enum_types_;
 };
 
 }  // namespace cppc

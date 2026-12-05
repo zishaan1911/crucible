@@ -1,0 +1,67 @@
+#pragma once
+
+#include <utility>
+
+namespace std {
+
+template <typename T>
+T min(T a, T b) {
+    return a < b ? a : b;
+}
+
+template <typename T>
+T max(T a, T b) {
+    return a > b ? a : b;
+}
+
+template <typename Iter, typename Func>
+void for_each(Iter first, Iter last, Func f) {
+    for (; first != last; ++first) {
+        f(*first);
+    }
+}
+
+template <typename Iter, typename Pred>
+int count_if(Iter first, Iter last, Pred p) {
+    int count = 0;
+    for (; first != last; ++first) {
+        if (p(*first)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+template <typename Iter, typename T>
+Iter find(Iter first, Iter last, const T& value) {
+    for (; first != last; ++first) {
+        if (*first == value) {
+            return first;
+        }
+    }
+    return last;
+}
+
+template <typename Iter>
+void sort(Iter first, Iter last) {
+    for (Iter i = first; i != last; ++i) {
+        for (Iter j = i + 1; j != last; ++j) {
+            if (*j < *i) {
+                std::swap(*i, *j);
+            }
+        }
+    }
+}
+
+template <typename Iter, typename Compare>
+void sort(Iter first, Iter last, Compare comp) {
+    for (Iter i = first; i != last; ++i) {
+        for (Iter j = i + 1; j != last; ++j) {
+            if (comp(*j, *i)) {
+                std::swap(*i, *j);
+            }
+        }
+    }
+}
+
+}  // namespace std

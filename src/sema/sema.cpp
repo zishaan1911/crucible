@@ -234,7 +234,7 @@ Symbol* Sema::lookup_symbol(const std::vector<std::string>& ns_parts, bool is_gl
         return (sit != cur->symbols.end()) ? sit->second : nullptr;
     }
 
-    if (Symbol* local = symbols_.lookup(name)) {
+    if (Symbol* local = symbols_.lookup_above(name, local_min_depth_)) {
         return local;
     }
 
@@ -642,6 +642,11 @@ bool Sema::is_assignable(const Type* dst, const Type* src) const {
             if (s_st->is_derived_from(d_st)) return true;
         }
     }
+    if (dst->is_arithmetic()) {
+        if (const auto* et = dynamic_cast<const EnumType*>(src->unqualified())) {
+            if (!et->is_scoped()) return true;
+        }
+    }
     return false;
 }
 
@@ -933,8 +938,91 @@ void Sema::register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope) 
     current_struct_ = prev_struct;
 }
 
+void Sema::register_enum(EnumDecl& ed, NamespaceScope* ns_scope) {
+    const Type* underlying = types_.int_type();
+    if (ed.underlying_type) {
+        underlying = resolve_type_expr(ed.underlying_type.get());
+        if (!underlying->is_error() && !underlying->is_integer()) {
+            diags_.error(ed.underlying_type->span, "enum underlying type must be integral");
+            underlying = types_.int_type();
+        }
+    }
+    EnumType* et = types_.create_enum_type(ed.name, ed.namespace_path, ed.is_scoped, underlying);
+    int64_t next_val = 0;
+    for (auto& e : ed.enumerators) {
+        int64_t val = next_val;
+        if (e.value) {
+            auto cv = eval_const_int_expr(e.value.get());
+            if (!cv) {
+                diags_.error(e.value->span, "enumerator value must be an integer constant expression");
+            } else {
+                val = *cv;
+            }
+        }
+        e.resolved_value = val;
+        et->add_enumerator(e.name, val);
+        next_val = val + 1;
+    }
+    ed.resolved_type = et;
+    if (ns_scope) {
+        if (ns_scope->symbols.count(ed.name)) {
+            diags_.error(ed.span, "redeclaration of '" + ed.name + "'");
+            return;
+        }
+        ns_scope->enums[ed.name] = et;
+        auto type_sym = std::make_unique<Symbol>(
+            Symbol{SymbolKind::TypeAlias, ed.name, et, ed.span, nullptr, false, {}, 0});
+        ns_scope->symbols.emplace(ed.name, type_sym.get());
+        global_sym_arena_.push_back(std::move(type_sym));
+
+        if (!ed.is_scoped) {
+            for (const auto& e : ed.enumerators) {
+                if (ns_scope->symbols.count(e.name)) {
+                    diags_.error(e.span, "redeclaration of enumerator '" + e.name + "'");
+                    continue;
+                }
+                auto esym = std::make_unique<Symbol>(Symbol{
+                    SymbolKind::EnumConstant, e.name, et, e.span, nullptr, false, {},
+                    e.resolved_value});
+                ns_scope->symbols.emplace(e.name, esym.get());
+                global_sym_arena_.push_back(std::move(esym));
+            }
+        }
+    }
+}
+
+const EnumType* Sema::lookup_enum(const std::vector<std::string>& ns_parts,
+                                  bool is_global_qualified, const std::string& name) const {
+    if (is_global_qualified || !ns_parts.empty()) {
+        NamespaceScope* cur = find_qualified_namespace(ns_parts, is_global_qualified);
+        if (!cur) return nullptr;
+        auto eit = cur->enums.find(name);
+        return (eit != cur->enums.end()) ? eit->second : nullptr;
+    }
+    std::unordered_set<const NamespaceScope*> visited;
+    auto search = [&](auto& self, NamespaceScope* ns) -> const EnumType* {
+        if (!ns || !visited.insert(ns).second) return nullptr;
+        auto it = ns->enums.find(name);
+        if (it != ns->enums.end()) return it->second;
+        for (NamespaceScope* uns : ns->using_namespaces) {
+            if (const EnumType* found = self(self, uns)) return found;
+        }
+        return nullptr;
+    };
+    for (auto bit = block_using_stack_.rbegin(); bit != block_using_stack_.rend(); ++bit) {
+        for (NamespaceScope* uns : *bit) {
+            if (const EnumType* found = search(search, uns)) return found;
+        }
+    }
+    for (NamespaceScope* sc = current_ns_; sc != nullptr; sc = sc->parent) {
+        if (const EnumType* found = search(search, sc)) return found;
+    }
+    return nullptr;
+}
+
 void Sema::register_container(const std::vector<TypeAliasDecl>& aliases,
                               const std::vector<UsingNamespaceDecl>& usings,
+                              const std::vector<std::unique_ptr<EnumDecl>>& enums,
                               const std::vector<std::unique_ptr<StructDecl>>& structs,
                               const std::vector<std::unique_ptr<GlobalVarDecl>>& globals,
                               const std::vector<std::unique_ptr<FunctionDecl>>& functions,
@@ -948,6 +1036,9 @@ void Sema::register_container(const std::vector<TypeAliasDecl>& aliases,
                 resolve_namespace_path(ud.ns_parts, ud.is_global_qualified, ud.span)) {
             scope->using_namespaces.push_back(target);
         }
+    }
+    for (const auto& ed : enums) {
+        register_enum(*ed, scope);
     }
     for (const auto& al : aliases) {
         register_alias(al, scope);
@@ -969,8 +1060,8 @@ void Sema::register_container(const std::vector<TypeAliasDecl>& aliases,
     }
     for (const auto& sub : sub_nss) {
         NamespaceScope* child = get_or_create_child_ns(scope, sub->name);
-        register_container(sub->aliases, sub->using_directives, sub->structs, sub->globals,
-                           sub->functions, sub->namespaces, child);
+        register_container(sub->aliases, sub->using_directives, sub->enums, sub->structs,
+                           sub->globals, sub->functions, sub->namespaces, child);
     }
 
     current_ns_ = prev_ns;
@@ -1013,8 +1104,8 @@ bool Sema::analyze(TranslationUnit& tu) {
     current_tu_ = &tu;
     predeclare_namespaces(tu.namespaces, root_ns_.get());
     predeclare_structs(tu.structs, tu.namespaces, root_ns_.get());
-    register_container(tu.aliases, tu.using_directives, tu.structs, tu.globals, tu.functions,
-                       tu.namespaces, root_ns_.get());
+    register_container(tu.aliases, tu.using_directives, tu.enums, tu.structs, tu.globals,
+                       tu.functions, tu.namespaces, root_ns_.get());
 
     current_ns_ = root_ns_.get();
     for (const auto& sd : tu.structs) {
@@ -1076,7 +1167,18 @@ void Sema::register_alias(const TypeAliasDecl& al, NamespaceScope* ns_scope) {
 
 void Sema::register_global(GlobalVarDecl& gv, NamespaceScope* ns_scope) {
     const Type* var_type = nullptr;
-    if (auto* arr_expr = dynamic_cast<ArrayTypeExpr*>(gv.type.get())) {
+    const Type* pre_init_t = nullptr;
+    if (contains_auto(gv.type.get())) {
+        if (!gv.init) {
+            diags_.error(gv.span, "declaration of variable '" + gv.name +
+                                      "' with deduced type 'auto' requires an initializer");
+            var_type = types_.error_type();
+        } else {
+            pre_init_t = analyze_expr(*gv.init);
+            const Type* deduced = deduce_auto_type(gv.type.get(), pre_init_t, gv.span);
+            var_type = substitute_auto(gv.type.get(), deduced);
+        }
+    } else if (auto* arr_expr = dynamic_cast<ArrayTypeExpr*>(gv.type.get())) {
         if (!arr_expr->size.has_value()) {
             auto* ilist = dynamic_cast<InitListExpr*>(gv.init.get());
             if (!ilist || ilist->elements.empty()) {
@@ -1120,7 +1222,7 @@ void Sema::register_global(GlobalVarDecl& gv, NamespaceScope* ns_scope) {
                 diags_.error(ilist->span, "excess elements in scalar global initializer");
             }
         } else {
-            const Type* it = analyze_expr(*gv.init);
+            const Type* it = pre_init_t ? pre_init_t : analyze_expr(*gv.init);
             if (!is_assignable(var_type, it)) {
                 diags_.error(gv.init->span,
                              "cannot initialize global '" + gv.name + "' of type '" +
@@ -1143,7 +1245,13 @@ void Sema::register_global(GlobalVarDecl& gv, NamespaceScope* ns_scope) {
 }
 
 void Sema::register_function(FunctionDecl& fn, NamespaceScope* ns_scope) {
-    const Type* ret_type = resolve_type_expr(fn.return_type.get());
+    const Type* ret_type = nullptr;
+    if (contains_auto(fn.return_type.get())) {
+        fn.has_auto_return = true;
+        ret_type = types_.void_type();
+    } else {
+        ret_type = resolve_type_expr(fn.return_type.get());
+    }
     if (!ret_type->is_reference()) {
         if (auto* rst = dynamic_cast<const StructType*>(ret_type->unqualified())) {
             if (rst->is_abstract()) {
@@ -1236,13 +1344,28 @@ void Sema::register_function(FunctionDecl& fn, NamespaceScope* ns_scope) {
 }
 
 void Sema::analyze_function(FunctionDecl& fn) {
+    if (analyzed_functions_.count(&fn) || analyzing_functions_.count(&fn)) return;
     const auto* fn_type = dynamic_cast<const FunctionType*>(fn.resolved_type);
     if (!fn_type) return;
+    analyzing_functions_.insert(&fn);
 
     const StructType* prev_struct = current_struct_;
     bool prev_const_method = current_method_const_;
+    const Type* prev_ret_type = current_return_type_;
+    std::string prev_fn_name = current_function_name_;
+    bool prev_deducing_ret = deducing_return_type_;
+    const Type* prev_deduced_ret = deduced_return_type_;
+    size_t prev_min_depth = local_min_depth_;
+    int prev_break_depth = break_depth_;
+    int prev_cont_depth = continue_depth_;
+
     current_return_type_ = fn_type->return_type();
     current_function_name_ = fn.name;
+    deducing_return_type_ = fn.has_auto_return;
+    deduced_return_type_ = nullptr;
+    local_min_depth_ = 0;
+    break_depth_ = 0;
+    continue_depth_ = 0;
     if (fn.is_method) {
         current_struct_ = fn.owner_struct;
         current_method_const_ = fn.is_const_method;
@@ -1348,12 +1471,28 @@ void Sema::analyze_function(FunctionDecl& fn) {
         analyze_block(*fn.body, false);
     }
 
+    if (fn.has_auto_return) {
+        const Type* final_ret = types_.void_type();
+        if (deduced_return_type_) {
+            final_ret = substitute_auto(fn.return_type.get(), deduced_return_type_);
+        }
+        fn.resolved_type = types_.get_function_type(final_ret, fn_type->params(), fn.is_variadic);
+        fn.has_auto_return = false;
+    }
+
     block_using_stack_.pop_back();
     symbols_.pop_scope();
-    current_return_type_ = nullptr;
-    current_function_name_.clear();
+    current_return_type_ = prev_ret_type;
+    current_function_name_ = std::move(prev_fn_name);
     current_struct_ = prev_struct;
     current_method_const_ = prev_const_method;
+    deducing_return_type_ = prev_deducing_ret;
+    deduced_return_type_ = prev_deduced_ret;
+    local_min_depth_ = prev_min_depth;
+    break_depth_ = prev_break_depth;
+    continue_depth_ = prev_cont_depth;
+    analyzing_functions_.erase(&fn);
+    analyzed_functions_.insert(&fn);
 }
 
 void Sema::analyze_block(BlockStmt& block, bool push_new_scope) {
@@ -1438,24 +1577,161 @@ void Sema::analyze_stmt(Stmt& stmt) {
         --break_depth_;
         block_using_stack_.pop_back();
         symbols_.pop_scope();
+    } else if (auto* rf = dynamic_cast<RangeForStmt*>(&stmt)) {
+        const Type* rt = analyze_expr(*rf->range_expr);
+        rf->resolved_range_type = rt;
+        const Type* elem_t = types_.error_type();
+        if (!rt->is_error()) {
+            const Type* stripped = rt->strip_ref();
+            if (auto* arr = dynamic_cast<const ArrayType*>(stripped->unqualified())) {
+                rf->is_array_range = true;
+                rf->array_count = arr->count();
+                elem_t = stripped->is_const() ? types_.get_const_type(arr->element_type())
+                                              : arr->element_type();
+            } else if (auto* st = dynamic_cast<const StructType*>(stripped->unqualified())) {
+                bool obj_const = stripped->is_const();
+                std::vector<FunctionDecl*> b_cands = collect_struct_methods(st, "begin");
+                std::vector<FunctionDecl*> e_cands = collect_struct_methods(st, "end");
+                std::vector<const Expr*> no_exprs;
+                std::vector<const Type*> no_types;
+                FunctionDecl* bf =
+                    b_cands.empty()
+                        ? nullptr
+                        : resolve_overload_exprs(b_cands, no_exprs, no_types, rf->range_expr->span,
+                                                 "begin", true, obj_const);
+                FunctionDecl* ef =
+                    e_cands.empty()
+                        ? nullptr
+                        : resolve_overload_exprs(e_cands, no_exprs, no_types, rf->range_expr->span,
+                                                 "end", true, obj_const);
+                if (!bf || !ef) {
+                    diags_.error(rf->range_expr->span,
+                                 "range type '" + stripped->to_string() +
+                                     "' must provide begin() and end()");
+                } else {
+                    const auto* bft = dynamic_cast<const FunctionType*>(bf->resolved_type);
+                    const auto* eft = dynamic_cast<const FunctionType*>(ef->resolved_type);
+                    const auto* bpt =
+                        bft ? dynamic_cast<const PointerType*>(bft->return_type()->unqualified())
+                            : nullptr;
+                    const auto* ept =
+                        eft ? dynamic_cast<const PointerType*>(eft->return_type()->unqualified())
+                            : nullptr;
+                    if (!bpt || !ept ||
+                        bpt->pointee()->unqualified() != ept->pointee()->unqualified()) {
+                        diags_.error(rf->range_expr->span,
+                                     "range begin()/end() must return matching pointer iterators");
+                    } else {
+                        rf->begin_method = bf;
+                        rf->end_method = ef;
+                        rf->iter_type = bpt;
+                        elem_t = bpt->pointee();
+                    }
+                }
+            } else {
+                diags_.error(rf->range_expr->span,
+                             "invalid range expression of type '" + rt->to_string() +
+                                 "' in range-based 'for'");
+            }
+        }
+        rf->elem_type = elem_t;
+
+        const Type* var_t = nullptr;
+        if (contains_auto(rf->var_type.get())) {
+            const Type* d = deduce_auto_type(rf->var_type.get(), elem_t, rf->var_span);
+            var_t = substitute_auto(rf->var_type.get(), d);
+        } else {
+            var_t = resolve_type_expr(rf->var_type.get());
+        }
+        rf->resolved_var_type = var_t;
+
+        if (!elem_t->is_error() && !var_t->is_error()) {
+            if (auto* ref = dynamic_cast<const ReferenceType*>(var_t)) {
+                const Type* dst_base = ref->pointee()->unqualified();
+                const Type* src_base = elem_t->unqualified();
+                if (elem_t->is_const() && !ref->pointee()->is_const()) {
+                    diags_.error(rf->var_span,
+                                 "binding reference discards qualifiers in range 'for'");
+                } else if (dst_base != src_base) {
+                    diags_.error(rf->var_span, "incompatible reference type in range 'for'");
+                }
+            } else if (auto* est = dynamic_cast<const StructType*>(var_t->unqualified())) {
+                if (!est->ctors().empty()) {
+                    IdentifierExpr dummy_id(rf->var_span, "__elem");
+                    Symbol dummy_sym{
+                        SymbolKind::Variable, "__elem", elem_t, rf->var_span, nullptr, false, {},
+                        0};
+                    dummy_id.resolved_symbol = &dummy_sym;
+                    std::vector<const Expr*> one_e{&dummy_id};
+                    std::vector<const Type*> one_t{elem_t};
+                    FunctionDecl* cc = resolve_overload_exprs(
+                        est->ctors(), one_e, one_t, rf->var_span, est->name(), false);
+                    if (cc) {
+                        check_access(to_sema_access(cc->access), est, rf->var_span, est->name());
+                        rf->elem_copy_ctor = cc;
+                    } else if (elem_t->unqualified() != est) {
+                        diags_.error(rf->var_span, "cannot initialize loop variable");
+                    }
+                } else if (!is_assignable(var_t, elem_t)) {
+                    diags_.error(rf->var_span, "cannot initialize loop variable");
+                }
+            } else if (!is_assignable(var_t, elem_t)) {
+                diags_.error(rf->var_span, "cannot initialize loop variable of type '" +
+                                               var_t->to_string() + "' with element of type '" +
+                                               elem_t->to_string() + "'");
+            }
+        }
+
+        symbols_.push_scope();
+        block_using_stack_.emplace_back();
+        Symbol* vsym = symbols_.declare(SymbolKind::Variable, rf->var_name, var_t, rf->var_span);
+        if (!vsym) {
+            diags_.error(rf->var_span, "redeclaration of variable '" + rf->var_name + "'");
+        }
+        rf->resolved_var = vsym;
+        ++break_depth_;
+        ++continue_depth_;
+        analyze_stmt(*rf->body);
+        --continue_depth_;
+        --break_depth_;
+        block_using_stack_.pop_back();
+        symbols_.pop_scope();
     } else if (auto* sw = dynamic_cast<SwitchStmt*>(&stmt)) {
         const Type* ct = analyze_expr(*sw->cond);
-        if (!ct->is_error() && !ct->is_integer()) {
-            diags_.error(sw->cond->span, "switch condition must have integer type");
+        if (!ct->is_error() && !ct->is_integer() && !ct->is_enum()) {
+            diags_.error(sw->cond->span, "switch condition must have integer or enum type");
         }
+        const auto* scoped_enum = dynamic_cast<const EnumType*>(ct->unqualified());
+        if (scoped_enum && !scoped_enum->is_scoped()) scoped_enum = nullptr;
+
         std::vector<int64_t> seen_cases;
         bool seen_default = false;
         ++break_depth_;
         symbols_.push_scope();
         block_using_stack_.emplace_back();
         for (auto& c : sw->cases) {
+            if (c.value_expr) {
+                const Type* vt = analyze_expr(*c.value_expr);
+                if (scoped_enum && !vt->is_error() && vt->unqualified() != scoped_enum) {
+                    diags_.error(c.value_expr->span,
+                                 "case value type '" + vt->to_string() +
+                                     "' does not match switch enum type '" +
+                                     scoped_enum->to_string() + "'");
+                }
+                auto cv = eval_const_int_expr(c.value_expr.get());
+                if (!cv) {
+                    diags_.error(c.value_expr->span, "case label does not reduce to an integer constant");
+                } else {
+                    c.value = *cv;
+                }
+            }
             if (c.value.has_value()) {
                 if (std::find(seen_cases.begin(), seen_cases.end(), *c.value) != seen_cases.end()) {
                     diags_.error(c.span, "duplicate case value '" + std::to_string(*c.value) + "'");
                 } else {
                     seen_cases.push_back(*c.value);
                 }
-            } else {
+            } else if (!c.value_expr) {
                 if (seen_default) {
                     diags_.error(c.span, "multiple default labels in one switch");
                 }
@@ -1477,7 +1753,25 @@ void Sema::analyze_stmt(Stmt& stmt) {
             diags_.error(cn->span, "'continue' statement not within a loop");
         }
     } else if (auto* r = dynamic_cast<ReturnStmt*>(&stmt)) {
-        if (current_return_type_->is_void()) {
+        if (deducing_return_type_) {
+            if (!r->value) {
+                if (deduced_return_type_ && !deduced_return_type_->is_void()) {
+                    diags_.error(r->span, "inconsistent deduction for 'auto' return type");
+                } else {
+                    deduced_return_type_ = types_.void_type();
+                }
+            } else {
+                const Type* vt = analyze_expr(*r->value);
+                const Type* dec = vt->is_error() ? vt : decay_type(vt);
+                if (!dec->is_error()) {
+                    if (!deduced_return_type_) {
+                        deduced_return_type_ = dec;
+                    } else if (deduced_return_type_ != dec && !is_assignable(deduced_return_type_, dec)) {
+                        diags_.error(r->span, "inconsistent deduction for 'auto' return type");
+                    }
+                }
+            }
+        } else if (current_return_type_->is_void()) {
             if (r->value) {
                 analyze_expr(*r->value);
                 diags_.error(r->span, "void function '" + current_function_name_ +
@@ -1508,7 +1802,22 @@ void Sema::analyze_stmt(Stmt& stmt) {
 void Sema::analyze_var_decl(VarDeclStmt& decl) {
     for (auto& item : decl.items) {
         const Type* var_type = nullptr;
-        if (auto* arr_expr = dynamic_cast<ArrayTypeExpr*>(item.type.get())) {
+        const Type* pre_init_t = nullptr;
+        if (contains_auto(item.type.get())) {
+            if (item.is_direct_init && item.ctor_args.size() == 1) {
+                pre_init_t = analyze_expr(*item.ctor_args[0]);
+                const Type* d = deduce_auto_type(item.type.get(), pre_init_t, item.span);
+                var_type = substitute_auto(item.type.get(), d);
+            } else if (item.init && !dynamic_cast<const InitListExpr*>(item.init.get())) {
+                pre_init_t = analyze_expr(*item.init);
+                const Type* d = deduce_auto_type(item.type.get(), pre_init_t, item.span);
+                var_type = substitute_auto(item.type.get(), d);
+            } else {
+                diags_.error(item.span, "declaration of variable '" + item.name +
+                                            "' with deduced type 'auto' requires an initializer");
+                var_type = types_.error_type();
+            }
+        } else if (auto* arr_expr = dynamic_cast<ArrayTypeExpr*>(item.type.get())) {
             if (!arr_expr->size.has_value()) {
                 auto* ilist = dynamic_cast<InitListExpr*>(item.init.get());
                 if (!ilist || ilist->elements.empty()) {
@@ -1545,8 +1854,12 @@ void Sema::analyze_var_decl(VarDeclStmt& decl) {
 
         if (item.is_direct_init) {
             std::vector<const Type*> arg_ts;
-            for (auto& a : item.ctor_args) {
-                arg_ts.push_back(analyze_expr(*a));
+            if (pre_init_t && item.ctor_args.size() == 1) {
+                arg_ts.push_back(pre_init_t);
+            } else {
+                for (auto& a : item.ctor_args) {
+                    arg_ts.push_back(analyze_expr(*a));
+                }
             }
             if (st) {
                 if (item.ctor_args.size() == 1 && arg_ts[0]->base_type() == st &&
@@ -1624,7 +1937,7 @@ void Sema::analyze_var_decl(VarDeclStmt& decl) {
                     ilist->resolved_type = types_.error_type();
                 }
             } else {
-                const Type* init_type = analyze_expr(*item.init);
+                const Type* init_type = pre_init_t ? pre_init_t : analyze_expr(*item.init);
                 if (auto* ref = dynamic_cast<const ReferenceType*>(var_type)) {
                     if (!can_bind_reference(ref, *item.init, init_type)) {
                         diags_.error(item.init->span,
@@ -1719,10 +2032,31 @@ const Type* Sema::analyze_expr(Expr& expr) {
         expr.resolved_type = types_.get_pointer_type(pt);
         return expr.resolved_type;
     }
+    if (auto* lam = dynamic_cast<LambdaExpr*>(&expr)) {
+        return analyze_lambda(*lam);
+    }
     if (auto* id = dynamic_cast<IdentifierExpr*>(&expr)) {
+        if (!id->ns_parts.empty()) {
+            std::vector<std::string> outer_ns(id->ns_parts.begin(), id->ns_parts.end() - 1);
+            if (const EnumType* et =
+                    lookup_enum(outer_ns, id->is_global_qualified, id->ns_parts.back())) {
+                if (auto val = et->find_enumerator(id->name)) {
+                    id->resolved_enum_value = *val;
+                    expr.resolved_type = et;
+                    return expr.resolved_type;
+                }
+                diags_.error(id->span, "no enumerator named '" + id->name + "' in '" +
+                                           et->to_string() + "'");
+                expr.resolved_type = types_.error_type();
+                return expr.resolved_type;
+            }
+        }
         Symbol* sym = lookup_symbol(id->ns_parts, id->is_global_qualified, id->name);
         if (sym) {
             id->resolved_symbol = sym;
+            if (sym->kind == SymbolKind::EnumConstant) {
+                id->resolved_enum_value = sym->enum_value;
+            }
             expr.resolved_type = sym->type->strip_ref();
             return expr.resolved_type;
         }
@@ -1731,12 +2065,22 @@ const Type* Sema::analyze_expr(Expr& expr) {
             if (fi) {
                 check_access(fi->access, owner, id->span, id->name);
                 id->resolved_member_field = fi;
-                expr.resolved_type =
-                    current_method_const_ ? types_.get_const_type(fi->type) : fi->type;
+                if (fi->type->is_reference()) {
+                    expr.resolved_type = fi->type->strip_ref();
+                } else {
+                    expr.resolved_type =
+                        current_method_const_ ? types_.get_const_type(fi->type) : fi->type;
+                }
                 return expr.resolved_type;
             }
         }
-        diags_.error(id->span, "use of undeclared identifier '" + id->name + "'");
+        if (local_min_depth_ > 0 && !id->is_global_qualified && id->ns_parts.empty() &&
+            symbols_.lookup(id->name) != nullptr) {
+            diags_.error(id->span, "variable '" + id->name +
+                                       "' cannot be implicitly captured in a lambda");
+        } else {
+            diags_.error(id->span, "use of undeclared identifier '" + id->name + "'");
+        }
         expr.resolved_type = types_.error_type();
         return expr.resolved_type;
     }
@@ -1838,6 +2182,10 @@ const Type* Sema::analyze_expr(Expr& expr) {
         if (obj_const && !chosen->is_const_method) {
             diags_.error(mc->span, "cannot call non-const method '" + mc->method_name +
                                        "' on const object");
+        }
+        if (chosen->has_auto_return && chosen->body && !analyzing_functions_.count(chosen) &&
+            !analyzed_functions_.count(chosen)) {
+            analyze_function(*chosen);
         }
         mc->resolved_method = chosen;
         const auto* ft = dynamic_cast<const FunctionType*>(chosen->resolved_type);
@@ -2058,7 +2406,8 @@ const Type* Sema::analyze_expr(Expr& expr) {
         bool ok = false;
         if (dst_base->is_void()) {
             ok = true;
-        } else if (dst_base->is_arithmetic() && src_decayed->is_arithmetic()) {
+        } else if ((dst_base->is_arithmetic() || dst_base->is_enum()) &&
+                   (src_decayed->is_arithmetic() || src_decayed->is_enum())) {
             ok = true;
         } else if (dst_base->is_pointer() &&
                    (src_decayed->is_pointer() || src_decayed->is_nullptr())) {
@@ -2325,6 +2674,14 @@ const Type* Sema::analyze_expr(Expr& expr) {
 
         const Type* lt = decay_type(lt_raw);
         const Type* rt = decay_type(rt_raw);
+        auto promote_enum = [](const Type* t) -> const Type* {
+            if (const auto* et = dynamic_cast<const EnumType*>(t->unqualified())) {
+                if (!et->is_scoped() && et->underlying()) return et->underlying();
+            }
+            return t;
+        };
+        const Type* plt = promote_enum(lt);
+        const Type* prt = promote_enum(rt);
 
         switch (b->op) {
             case BinaryOp::Comma:
@@ -2406,7 +2763,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
             case BinaryOp::Gt:
             case BinaryOp::Ge: {
                 bool ok = false;
-                if (lt->is_arithmetic() && rt->is_arithmetic()) {
+                if (lt->is_enum() && rt->is_enum() && lt->unqualified() == rt->unqualified()) {
+                    ok = true;
+                } else if (plt->is_arithmetic() && prt->is_arithmetic()) {
                     ok = true;
                 } else if (lt->is_pointer() && rt->is_pointer()) {
                     auto* lp = dynamic_cast<const PointerType*>(lt);
@@ -2429,7 +2788,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 return expr.resolved_type;
             }
             case BinaryOp::Add:
-                if (lt->is_pointer() && rt->is_integer()) {
+                if (lt->is_pointer() && prt->is_integer()) {
                     auto* pt = dynamic_cast<const PointerType*>(lt);
                     if (pt->pointee()->is_void()) {
                         diags_.error(b->span, "pointer arithmetic on 'void*' is not allowed");
@@ -2439,7 +2798,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     }
                     return expr.resolved_type;
                 }
-                if (lt->is_integer() && rt->is_pointer()) {
+                if (plt->is_integer() && rt->is_pointer()) {
                     auto* pt = dynamic_cast<const PointerType*>(rt);
                     if (pt->pointee()->is_void()) {
                         diags_.error(b->span, "pointer arithmetic on 'void*' is not allowed");
@@ -2449,15 +2808,15 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     }
                     return expr.resolved_type;
                 }
-                if (lt->is_arithmetic() && rt->is_arithmetic()) {
-                    expr.resolved_type = usual_arithmetic_conversion(lt, rt);
+                if (plt->is_arithmetic() && prt->is_arithmetic()) {
+                    expr.resolved_type = usual_arithmetic_conversion(plt, prt);
                 } else {
                     diags_.error(b->span, "invalid operands to '+'");
                     expr.resolved_type = types_.error_type();
                 }
                 return expr.resolved_type;
             case BinaryOp::Sub:
-                if (lt->is_pointer() && rt->is_integer()) {
+                if (lt->is_pointer() && prt->is_integer()) {
                     auto* pt = dynamic_cast<const PointerType*>(lt);
                     if (pt->pointee()->is_void()) {
                         diags_.error(b->span, "pointer arithmetic on 'void*' is not allowed");
@@ -2479,8 +2838,8 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     }
                     return expr.resolved_type;
                 }
-                if (lt->is_arithmetic() && rt->is_arithmetic()) {
-                    expr.resolved_type = usual_arithmetic_conversion(lt, rt);
+                if (plt->is_arithmetic() && prt->is_arithmetic()) {
+                    expr.resolved_type = usual_arithmetic_conversion(plt, prt);
                 } else {
                     diags_.error(b->span, "invalid operands to '-'");
                     expr.resolved_type = types_.error_type();
@@ -2488,11 +2847,11 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 return expr.resolved_type;
             case BinaryOp::Mul:
             case BinaryOp::Div:
-                if (!lt->is_arithmetic() || !rt->is_arithmetic()) {
+                if (!plt->is_arithmetic() || !prt->is_arithmetic()) {
                     diags_.error(b->span, "arithmetic operator requires numeric operands");
                     expr.resolved_type = types_.error_type();
                 } else {
-                    expr.resolved_type = usual_arithmetic_conversion(lt, rt);
+                    expr.resolved_type = usual_arithmetic_conversion(plt, prt);
                 }
                 return expr.resolved_type;
             case BinaryOp::Mod:
@@ -2501,11 +2860,11 @@ const Type* Sema::analyze_expr(Expr& expr) {
             case BinaryOp::BitXor:
             case BinaryOp::Shl:
             case BinaryOp::Shr:
-                if (!lt->is_integer() || !rt->is_integer()) {
+                if (!plt->is_integer() || !prt->is_integer()) {
                     diags_.error(b->span, "operator requires integer operands");
                     expr.resolved_type = types_.error_type();
                 } else {
-                    expr.resolved_type = usual_arithmetic_conversion(lt, rt);
+                    expr.resolved_type = usual_arithmetic_conversion(plt, prt);
                 }
                 return expr.resolved_type;
         }
@@ -2728,6 +3087,10 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 expr.resolved_type = types_.error_type();
                 return expr.resolved_type;
             }
+            if (chosen->has_auto_return && chosen->body && !analyzing_functions_.count(chosen) &&
+                !analyzed_functions_.count(chosen)) {
+                analyze_function(*chosen);
+            }
             const auto* fn_type = dynamic_cast<const FunctionType*>(chosen->resolved_type);
             c->resolved_callee = chosen;
             expr.resolved_type = fn_type->return_type();
@@ -2797,6 +3160,10 @@ const Type* Sema::analyze_expr(Expr& expr) {
         if (!chosen) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
+        }
+        if (chosen->has_auto_return && chosen->body && !analyzing_functions_.count(chosen) &&
+            !analyzed_functions_.count(chosen)) {
+            analyze_function(*chosen);
         }
         const auto* fn_type = dynamic_cast<const FunctionType*>(chosen->resolved_type);
         c->resolved_callee = chosen;
@@ -2901,6 +3268,28 @@ std::optional<int64_t> Sema::eval_const_int_expr(const Expr* e) {
     }
     if (auto* bl = dynamic_cast<const BoolLiteralExpr*>(e)) {
         return bl->value ? 1 : 0;
+    }
+    if (auto* id = dynamic_cast<const IdentifierExpr*>(e)) {
+        if (id->resolved_enum_value.has_value()) {
+            return *id->resolved_enum_value;
+        }
+        if (!id->ns_parts.empty()) {
+            std::vector<std::string> outer_ns(id->ns_parts.begin(), id->ns_parts.end() - 1);
+            if (const EnumType* et =
+                    lookup_enum(outer_ns, id->is_global_qualified, id->ns_parts.back())) {
+                if (auto val = et->find_enumerator(id->name)) {
+                    return *val;
+                }
+            }
+        }
+        if (Symbol* sym =
+                const_cast<Sema*>(this)->lookup_symbol(id->ns_parts, id->is_global_qualified,
+                                                       id->name)) {
+            if (sym->kind == SymbolKind::EnumConstant) {
+                return sym->enum_value;
+            }
+        }
+        return std::nullopt;
     }
     if (auto* u = dynamic_cast<const UnaryExpr*>(e)) {
         auto v = eval_const_int_expr(u->operand.get());
@@ -3189,7 +3578,13 @@ FunctionDecl* Sema::instantiate_func_template(FunctionDecl* tmpl, NamespaceScope
     NamespaceScope* prev_ns = current_ns_;
     current_ns_ = owner_ns ? owner_ns : root_ns_.get();
 
-    const Type* ret_type = resolve_type_expr(raw_fn->return_type.get());
+    const Type* ret_type = nullptr;
+    if (contains_auto(raw_fn->return_type.get())) {
+        raw_fn->has_auto_return = true;
+        ret_type = types_.void_type();
+    } else {
+        ret_type = resolve_type_expr(raw_fn->return_type.get());
+    }
     std::vector<const Type*> param_types;
     param_types.reserve(raw_fn->params.size());
     for (auto& p : raw_fn->params) {
@@ -3215,6 +3610,405 @@ FunctionDecl* Sema::instantiate_func_template(FunctionDecl* tmpl, NamespaceScope
     current_tu_->instantiated_functions.push_back(std::move(inst_fn));
     pending_func_bodies_.emplace_back(raw_fn, owner_ns ? owner_ns : root_ns_.get());
     return raw_fn;
+}
+
+bool Sema::contains_auto(const TypeExpr* te) const {
+    if (!te) return false;
+    if (dynamic_cast<const AutoTypeExpr*>(te)) return true;
+    if (auto* q = dynamic_cast<const QualTypeExpr*>(te)) return contains_auto(q->inner.get());
+    if (auto* p = dynamic_cast<const PointerTypeExpr*>(te)) return contains_auto(p->pointee.get());
+    if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(te)) return contains_auto(r->pointee.get());
+    return false;
+}
+
+const Type* Sema::deduce_auto_type(const TypeExpr* decl_te, const Type* init_type, SourceSpan sp) {
+    if (!init_type || init_type->is_error()) return types_.error_type();
+    if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(decl_te)) {
+        const TypeExpr* inner = r->pointee.get();
+        if (auto* q = dynamic_cast<const QualTypeExpr*>(inner)) {
+            if (q->is_const) {
+                return init_type->base_type();
+            }
+            inner = q->inner.get();
+        }
+        return deduce_auto_type(inner, init_type->strip_ref(), sp);
+    }
+    if (auto* q = dynamic_cast<const QualTypeExpr*>(decl_te)) {
+        return deduce_auto_type(q->inner.get(), init_type, sp);
+    }
+    if (auto* p = dynamic_cast<const PointerTypeExpr*>(decl_te)) {
+        const Type* dt = decay_type(init_type);
+        auto* pt = dynamic_cast<const PointerType*>(dt);
+        if (!pt) {
+            diags_.error(sp, "cannot deduce pointer 'auto*' from non-pointer type '" +
+                                 init_type->to_string() + "'");
+            return types_.error_type();
+        }
+        return deduce_auto_type(p->pointee.get(), pt->pointee(), sp);
+    }
+    if (dynamic_cast<const AutoTypeExpr*>(decl_te)) {
+        return decay_type(init_type);
+    }
+    return types_.error_type();
+}
+
+const Type* Sema::substitute_auto(const TypeExpr* decl_te, const Type* deduced) {
+    if (!deduced || deduced->is_error()) return types_.error_type();
+    if (dynamic_cast<const AutoTypeExpr*>(decl_te)) return deduced;
+    if (auto* q = dynamic_cast<const QualTypeExpr*>(decl_te)) {
+        const Type* inner = substitute_auto(q->inner.get(), deduced);
+        return q->is_const ? types_.get_const_type(inner) : inner;
+    }
+    if (auto* p = dynamic_cast<const PointerTypeExpr*>(decl_te)) {
+        const Type* pt = substitute_auto(p->pointee.get(), deduced);
+        return types_.get_pointer_type(pt);
+    }
+    if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(decl_te)) {
+        const Type* pt = substitute_auto(r->pointee.get(), deduced);
+        return types_.get_reference_type(pt);
+    }
+    return deduced;
+}
+
+namespace {
+
+void collect_expr_ids(const Expr* e, std::unordered_set<std::string>& bound,
+                      std::vector<std::string>& refs);
+void collect_stmt_ids(const Stmt* s, std::unordered_set<std::string>& bound,
+                      std::vector<std::string>& refs);
+
+void collect_expr_ids(const Expr* e, std::unordered_set<std::string>& bound,
+                      std::vector<std::string>& refs) {
+    if (!e) return;
+    if (auto* id = dynamic_cast<const IdentifierExpr*>(e)) {
+        if (!id->is_global_qualified && id->ns_parts.empty() && !bound.count(id->name)) {
+            refs.push_back(id->name);
+        }
+        return;
+    }
+    if (auto* u = dynamic_cast<const UnaryExpr*>(e)) {
+        collect_expr_ids(u->operand.get(), bound, refs);
+    } else if (auto* b = dynamic_cast<const BinaryExpr*>(e)) {
+        collect_expr_ids(b->lhs.get(), bound, refs);
+        collect_expr_ids(b->rhs.get(), bound, refs);
+    } else if (auto* t = dynamic_cast<const TernaryExpr*>(e)) {
+        collect_expr_ids(t->cond.get(), bound, refs);
+        collect_expr_ids(t->then_expr.get(), bound, refs);
+        collect_expr_ids(t->else_expr.get(), bound, refs);
+    } else if (auto* c = dynamic_cast<const CallExpr*>(e)) {
+        collect_expr_ids(c->callee.get(), bound, refs);
+        for (const auto& ta : c->template_args) {
+            if (!ta.is_type && ta.expr_arg) collect_expr_ids(ta.expr_arg.get(), bound, refs);
+        }
+        for (const auto& a : c->args) collect_expr_ids(a.get(), bound, refs);
+    } else if (auto* mc = dynamic_cast<const MethodCallExpr*>(e)) {
+        collect_expr_ids(mc->object.get(), bound, refs);
+        for (const auto& a : mc->args) collect_expr_ids(a.get(), bound, refs);
+    } else if (auto* ma = dynamic_cast<const MemberAccessExpr*>(e)) {
+        collect_expr_ids(ma->object.get(), bound, refs);
+    } else if (auto* sub = dynamic_cast<const SubscriptExpr*>(e)) {
+        collect_expr_ids(sub->base.get(), bound, refs);
+        collect_expr_ids(sub->index.get(), bound, refs);
+    } else if (auto* cs = dynamic_cast<const CastExpr*>(e)) {
+        collect_expr_ids(cs->operand.get(), bound, refs);
+    } else if (auto* ce = dynamic_cast<const ConstructExpr*>(e)) {
+        for (const auto& a : ce->args) collect_expr_ids(a.get(), bound, refs);
+    } else if (auto* ne = dynamic_cast<const NewExpr*>(e)) {
+        collect_expr_ids(ne->array_size.get(), bound, refs);
+        for (const auto& a : ne->args) collect_expr_ids(a.get(), bound, refs);
+    } else if (auto* de = dynamic_cast<const DeleteExpr*>(e)) {
+        collect_expr_ids(de->expr.get(), bound, refs);
+    } else if (auto* sz = dynamic_cast<const SizeofExpr*>(e)) {
+        collect_expr_ids(sz->expr_arg.get(), bound, refs);
+    } else if (auto* ilist = dynamic_cast<const InitListExpr*>(e)) {
+        for (const auto& el : ilist->elements) collect_expr_ids(el.get(), bound, refs);
+    } else if (auto* lam = dynamic_cast<const LambdaExpr*>(e)) {
+        for (const auto& cap : lam->captures) {
+            if (!bound.count(cap.name)) refs.push_back(cap.name);
+        }
+        if (lam->capture_default != CaptureDefault::None && lam->body) {
+            auto sub_bound = bound;
+            for (const auto& p : lam->params) {
+                if (!p.name.empty()) sub_bound.insert(p.name);
+            }
+            collect_stmt_ids(lam->body.get(), sub_bound, refs);
+        }
+    }
+}
+
+void collect_stmt_ids(const Stmt* s, std::unordered_set<std::string>& bound,
+                      std::vector<std::string>& refs) {
+    if (!s) return;
+    if (auto* b = dynamic_cast<const BlockStmt*>(s)) {
+        auto inner = bound;
+        for (const auto& st : b->stmts) collect_stmt_ids(st.get(), inner, refs);
+    } else if (auto* v = dynamic_cast<const VarDeclStmt*>(s)) {
+        for (const auto& item : v->items) {
+            collect_expr_ids(item.init.get(), bound, refs);
+            for (const auto& ca : item.ctor_args) collect_expr_ids(ca.get(), bound, refs);
+            bound.insert(item.name);
+        }
+    } else if (auto* es = dynamic_cast<const ExprStmt*>(s)) {
+        collect_expr_ids(es->expr.get(), bound, refs);
+    } else if (auto* ifs = dynamic_cast<const IfStmt*>(s)) {
+        collect_expr_ids(ifs->cond.get(), bound, refs);
+        collect_stmt_ids(ifs->then_branch.get(), bound, refs);
+        collect_stmt_ids(ifs->else_branch.get(), bound, refs);
+    } else if (auto* ws = dynamic_cast<const WhileStmt*>(s)) {
+        collect_expr_ids(ws->cond.get(), bound, refs);
+        collect_stmt_ids(ws->body.get(), bound, refs);
+    } else if (auto* dws = dynamic_cast<const DoWhileStmt*>(s)) {
+        collect_stmt_ids(dws->body.get(), bound, refs);
+        collect_expr_ids(dws->cond.get(), bound, refs);
+    } else if (auto* fs = dynamic_cast<const ForStmt*>(s)) {
+        auto inner = bound;
+        collect_stmt_ids(fs->init.get(), inner, refs);
+        collect_expr_ids(fs->cond.get(), inner, refs);
+        collect_expr_ids(fs->step.get(), inner, refs);
+        collect_stmt_ids(fs->body.get(), inner, refs);
+    } else if (auto* rfs = dynamic_cast<const RangeForStmt*>(s)) {
+        collect_expr_ids(rfs->range_expr.get(), bound, refs);
+        auto inner = bound;
+        inner.insert(rfs->var_name);
+        collect_stmt_ids(rfs->body.get(), inner, refs);
+    } else if (auto* sw = dynamic_cast<const SwitchStmt*>(s)) {
+        collect_expr_ids(sw->cond.get(), bound, refs);
+        auto inner = bound;
+        for (const auto& c : sw->cases) {
+            collect_expr_ids(c.value_expr.get(), inner, refs);
+            for (const auto& st : c.stmts) collect_stmt_ids(st.get(), inner, refs);
+        }
+    } else if (auto* rs = dynamic_cast<const ReturnStmt*>(s)) {
+        collect_expr_ids(rs->value.get(), bound, refs);
+    }
+}
+
+}  // namespace
+
+const Type* Sema::analyze_lambda(LambdaExpr& lam) {
+    if (!current_tu_) return types_.error_type();
+
+    std::unordered_set<std::string> seen_caps;
+    for (auto& cap : lam.captures) {
+        if (!seen_caps.insert(cap.name).second) {
+            diags_.error(cap.span, "duplicate capture '" + cap.name + "'");
+            continue;
+        }
+        Symbol* osym = symbols_.lookup_above(cap.name, local_min_depth_);
+        if (osym && (osym->kind == SymbolKind::Variable || osym->kind == SymbolKind::Parameter) &&
+            !osym->is_global) {
+            cap.resolved_outer_sym = osym;
+            continue;
+        }
+        if (current_struct_) {
+            if (const FieldInfo* ofi = current_struct_->find_own_field(cap.name)) {
+                cap.resolved_outer_field = ofi;
+                continue;
+            }
+        }
+        diags_.error(cap.span, "cannot capture '" + cap.name + "' in lambda");
+    }
+
+    if (lam.capture_default != CaptureDefault::None && lam.body) {
+        std::unordered_set<std::string> bound;
+        for (const auto& p : lam.params) {
+            if (!p.name.empty()) bound.insert(p.name);
+        }
+        std::vector<std::string> ref_names;
+        collect_stmt_ids(lam.body.get(), bound, ref_names);
+        for (const std::string& name : ref_names) {
+            if (seen_caps.count(name)) continue;
+            Symbol* osym = symbols_.lookup_above(name, local_min_depth_);
+            const FieldInfo* ofi =
+                (!osym && current_struct_) ? current_struct_->find_own_field(name) : nullptr;
+            if (osym &&
+                (osym->kind == SymbolKind::Variable || osym->kind == SymbolKind::Parameter) &&
+                !osym->is_global) {
+                LambdaCapture nc;
+                nc.span = lam.span;
+                nc.name = name;
+                nc.by_ref = (lam.capture_default == CaptureDefault::ByRef);
+                nc.resolved_outer_sym = osym;
+                lam.captures.push_back(std::move(nc));
+                seen_caps.insert(name);
+            } else if (ofi) {
+                LambdaCapture nc;
+                nc.span = lam.span;
+                nc.name = name;
+                nc.by_ref = (lam.capture_default == CaptureDefault::ByRef);
+                nc.resolved_outer_field = ofi;
+                lam.captures.push_back(std::move(nc));
+                seen_caps.insert(name);
+            }
+        }
+    }
+
+    std::string cname = "__lambda_" + std::to_string(lambda_counter_++);
+    auto sd = std::make_unique<StructDecl>();
+    sd->span = lam.span;
+    sd->is_class = true;
+    sd->name = cname;
+    StructType* closure_st = types_.create_struct_type(cname, {}, true);
+    sd->resolved_type = closure_st;
+
+    bool needs_dtor = false;
+    for (auto& cap : lam.captures) {
+        const Type* raw_t = cap.resolved_outer_sym
+                                ? cap.resolved_outer_sym->type
+                                : (cap.resolved_outer_field ? cap.resolved_outer_field->type
+                                                            : types_.error_type());
+        if (raw_t->is_error()) continue;
+        if (cap.by_ref) {
+            const Type* ftype = types_.get_reference_type(raw_t->strip_ref());
+            cap.captured_type = ftype;
+            closure_st->fields().push_back(FieldInfo{cap.name, ftype, 0, Access::Private});
+        } else {
+            const Type* val_t = raw_t->strip_ref()->unqualified();
+            cap.captured_type = val_t;
+            if (auto* vst = dynamic_cast<const StructType*>(val_t)) {
+                if (!vst->ctors().empty()) {
+                    IdentifierExpr dummy_id(cap.span, cap.name);
+                    Symbol dummy_sym{
+                        SymbolKind::Variable, cap.name, val_t, cap.span, nullptr, false, {}, 0};
+                    dummy_id.resolved_symbol = &dummy_sym;
+                    std::vector<const Expr*> one_e{&dummy_id};
+                    std::vector<const Type*> one_t{val_t};
+                    FunctionDecl* cc = resolve_overload_exprs(
+                        vst->ctors(), one_e, one_t, cap.span, vst->name(), false);
+                    if (cc) {
+                        check_access(to_sema_access(cc->access), vst, cap.span, vst->name());
+                        cap.copy_ctor = cc;
+                    }
+                }
+                if (vst->effective_destructor()) needs_dtor = true;
+            }
+            closure_st->fields().push_back(FieldInfo{cap.name, val_t, 0, Access::Private});
+        }
+    }
+    closure_st->compute_layout();
+
+    auto op_fn = std::make_unique<FunctionDecl>();
+    op_fn->span = lam.span;
+    op_fn->name = "operator()";
+    op_fn->is_method = true;
+    op_fn->is_const_method = !lam.is_mutable;
+    op_fn->access = AccessSpecifier::Public;
+    op_fn->owner_struct_name = cname;
+    op_fn->owner_struct = closure_st;
+    op_fn->return_type = std::move(lam.return_type);
+    op_fn->params = std::move(lam.params);
+    op_fn->body = std::move(lam.body);
+
+    const Type* explicit_ret =
+        op_fn->return_type ? resolve_type_expr(op_fn->return_type.get()) : nullptr;
+    op_fn->has_auto_return = (explicit_ret == nullptr);
+
+    std::vector<const Type*> param_types;
+    param_types.reserve(op_fn->params.size());
+    for (auto& p : op_fn->params) {
+        const Type* pt = nullptr;
+        if (auto* arr = dynamic_cast<const ArrayTypeExpr*>(p.type.get())) {
+            pt = types_.get_pointer_type(resolve_type_expr(arr->element.get()));
+        } else {
+            pt = resolve_type_expr(p.type.get());
+            if (auto* at = dynamic_cast<const ArrayType*>(pt->unqualified())) {
+                pt = types_.get_pointer_type(at->element_type());
+            }
+        }
+        param_types.push_back(pt);
+    }
+
+    op_fn->resolved_type = types_.get_function_type(
+        explicit_ret ? explicit_ret : types_.void_type(), param_types, false);
+    op_fn->mangled_name = Mangler::mangle_method({}, cname, "operator()", param_types,
+                                                 op_fn->is_const_method, false, false);
+    FunctionDecl* raw_op = op_fn.get();
+    closure_st->methods().push_back(raw_op);
+    sd->methods.push_back(std::move(op_fn));
+
+    if (needs_dtor) {
+        auto dtor_fn = std::make_unique<FunctionDecl>();
+        dtor_fn->span = lam.span;
+        dtor_fn->name = "~" + cname;
+        dtor_fn->is_method = true;
+        dtor_fn->is_destructor = true;
+        dtor_fn->access = AccessSpecifier::Public;
+        dtor_fn->owner_struct_name = cname;
+        dtor_fn->owner_struct = closure_st;
+        dtor_fn->body =
+            std::make_unique<BlockStmt>(lam.span, std::vector<std::unique_ptr<Stmt>>{});
+        dtor_fn->resolved_type = types_.get_function_type(types_.void_type(), {}, false);
+        dtor_fn->mangled_name =
+            Mangler::mangle_method({}, cname, dtor_fn->name, {}, false, false, true);
+        closure_st->set_destructor(dtor_fn.get());
+        sd->methods.push_back(std::move(dtor_fn));
+    }
+
+    // Analyze operator() body in isolated local scope
+    const StructType* prev_struct = current_struct_;
+    bool prev_const_method = current_method_const_;
+    const Type* prev_ret_type = current_return_type_;
+    std::string prev_fn_name = current_function_name_;
+    bool prev_deducing_ret = deducing_return_type_;
+    const Type* prev_deduced_ret = deduced_return_type_;
+    size_t prev_min_depth = local_min_depth_;
+    int prev_break = break_depth_;
+    int prev_cont = continue_depth_;
+
+    current_struct_ = closure_st;
+    current_method_const_ = raw_op->is_const_method;
+    current_return_type_ = explicit_ret ? explicit_ret : types_.void_type();
+    current_function_name_ = raw_op->name;
+    deducing_return_type_ = raw_op->has_auto_return;
+    deduced_return_type_ = nullptr;
+    local_min_depth_ = symbols_.depth();
+    break_depth_ = 0;
+    continue_depth_ = 0;
+
+    symbols_.push_scope();
+    block_using_stack_.emplace_back();
+    const Type* this_pointee =
+        raw_op->is_const_method ? types_.get_const_type(closure_st) : closure_st;
+    raw_op->this_symbol = symbols_.declare(SymbolKind::Parameter, "this",
+                                           types_.get_pointer_type(this_pointee), raw_op->span);
+    for (size_t i = 0; i < raw_op->params.size(); ++i) {
+        auto& p = raw_op->params[i];
+        if (!p.name.empty()) {
+            Symbol* psym =
+                symbols_.declare(SymbolKind::Parameter, p.name, param_types[i], p.span);
+            if (!psym) {
+                diags_.error(p.span, "redefinition of lambda parameter '" + p.name + "'");
+            }
+            p.resolved_symbol = psym;
+        }
+    }
+    if (raw_op->body) {
+        analyze_block(*raw_op->body, false);
+    }
+    if (raw_op->has_auto_return) {
+        const Type* final_ret = deduced_return_type_ ? deduced_return_type_ : types_.void_type();
+        raw_op->resolved_type = types_.get_function_type(final_ret, param_types, false);
+        raw_op->has_auto_return = false;
+    }
+    analyzed_functions_.insert(raw_op);
+    block_using_stack_.pop_back();
+    symbols_.pop_scope();
+
+    current_struct_ = prev_struct;
+    current_method_const_ = prev_const_method;
+    current_return_type_ = prev_ret_type;
+    current_function_name_ = std::move(prev_fn_name);
+    deducing_return_type_ = prev_deducing_ret;
+    deduced_return_type_ = prev_deduced_ret;
+    local_min_depth_ = prev_min_depth;
+    break_depth_ = prev_break;
+    continue_depth_ = prev_cont;
+
+    lam.synthesized_struct = sd.get();
+    lam.closure_type = closure_st;
+    lam.resolved_type = closure_st;
+    current_tu_->instantiated_structs.push_back(std::move(sd));
+    return closure_st;
 }
 
 }  // namespace cppc

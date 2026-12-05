@@ -599,6 +599,71 @@ CPPC_TEST(templates_deduction_and_instantiation) {
     }
 }
 
+CPPC_TEST(modern_cpp_auto_enum_lambda) {
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "modern_ok.cpp",
+            "enum Unscoped { U_ZERO, U_FIVE = 5 };\n"
+            "enum class Scoped : int { A = 1, B = 2 };\n"
+            "auto add(int a, int b) { return a + b; }\n"
+            "int main() {\n"
+            "  auto x = U_FIVE;\n"
+            "  const auto& rx = x;\n"
+            "  auto* px = &x;\n"
+            "  Scoped s = Scoped::B;\n"
+            "  int arr[3] = {1, 2, 3};\n"
+            "  int sum = 0;\n"
+            "  for (auto& v : arr) { v += 1; }\n"
+            "  auto fn = [&, rx](int extra) { sum += add(*px, extra) + (int)s + rx; };\n"
+            "  fn(4);\n"
+            "  return sum;\n"
+            "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        CPPC_ASSERT(!diags.has_errors());
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(sema.analyze(*tu));
+    }
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "modern_bad_enum.cpp",
+            "enum class Scoped { A = 1 };\n"
+            "int main() { int x = Scoped::A; return x; }\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT_EQ(diags.error_count(), 1u);
+    }
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "modern_bad_capture.cpp",
+            "int main() {\n"
+            "  int secret = 7;\n"
+            "  auto bad = []() { return secret; };\n"
+            "  (void)bad;\n"
+            "  return 0;\n"
+            "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT_EQ(diags.error_count(), 1u);
+    }
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }

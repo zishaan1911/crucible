@@ -22,6 +22,15 @@ const FunctionDecl* find_default_ctor(const StructType* st) {
     return nullptr;
 }
 
+bool type_is_signed(const Type* t) {
+    if (!t) return true;
+    const Type* u = t->base_type();
+    if (const auto* et = dynamic_cast<const EnumType*>(u)) {
+        return et->underlying() ? et->underlying()->is_signed() : true;
+    }
+    return u->is_signed();
+}
+
 }  // namespace
 
 IRType IRBuilder::map_type(const Type* t) {
@@ -42,6 +51,10 @@ IRType IRBuilder::map_type(const Type* t) {
         case TypeKind::LongLong:
         case TypeKind::ULongLong: return IRType::I64;
         case TypeKind::Double: return IRType::F64;
+        case TypeKind::Enum: {
+            auto* et = static_cast<const EnumType*>(u);
+            return et->underlying() ? map_type(et->underlying()) : IRType::I32;
+        }
         case TypeKind::Pointer:
         case TypeKind::Nullptr:
         case TypeKind::Array:
@@ -114,6 +127,13 @@ bool IRBuilder::eval_const_scalar(const Expr* e, const Type* target_type,
         if (t->is_floating()) append_double(bl->value ? 1.0 : 0.0);
         else append_int(bl->value ? 1 : 0);
         return true;
+    }
+    if (auto* id = dynamic_cast<const IdentifierExpr*>(e)) {
+        if (id->resolved_enum_value.has_value()) {
+            if (t->is_floating()) append_double(static_cast<double>(*id->resolved_enum_value));
+            else append_int(*id->resolved_enum_value);
+            return true;
+        }
     }
     if (auto* fl = dynamic_cast<const FloatLiteralExpr*>(e)) {
         if (t->is_floating()) append_double(fl->value);
@@ -417,7 +437,7 @@ Operand IRBuilder::coerce_to(Operand val, const Type* from_t, const Type* to_t) 
     IRType target = map_type(to_t);
     if (val.type == target) return val;
     if (target == IRType::I1) return to_bool(val);
-    bool src_signed = from_t ? from_t->strip_ref()->is_signed() : true;
+    bool src_signed = type_is_signed(from_t);
     bool dst_unsigned = to_t ? to_t->strip_ref()->is_unsigned() : false;
     if (val.type == IRType::F64 && target != IRType::F64) {
         return emit_unary(dst_unsigned ? Opcode::FPToUI : Opcode::FPToSI, target, val);
@@ -1029,6 +1049,96 @@ void IRBuilder::lower_struct_expr(const Expr& expr, Operand dst_ptr) {
         return;
     }
 
+    if (auto* lam = dynamic_cast<const LambdaExpr*>(&expr)) {
+        const StructType* cst = lam->closure_type ? lam->closure_type : st;
+        if (!cst) return;
+        for (size_t i = 0; i < lam->captures.size() && i < cst->fields().size(); ++i) {
+            const auto& cap = lam->captures[i];
+            const auto& fi = cst->fields()[i];
+            Operand fptr =
+                (fi.offset == 0)
+                    ? dst_ptr
+                    : emit_binary(Opcode::PtrAdd, IRType::Ptr, dst_ptr,
+                                  Operand::const_int(static_cast<int64_t>(fi.offset), IRType::I64));
+            Operand src_addr = Operand::none();
+            if (cap.resolved_outer_sym) {
+                auto it = local_allocas_.find(cap.resolved_outer_sym);
+                if (it != local_allocas_.end()) {
+                    src_addr = Operand::vreg(it->second, IRType::Ptr);
+                    if (cap.resolved_outer_sym->type &&
+                        cap.resolved_outer_sym->type->is_reference()) {
+                        uint32_t dst = cur_fn_->new_vreg();
+                        Instruction ld;
+                        ld.op = Opcode::Load;
+                        ld.type = IRType::Ptr;
+                        ld.dst_vreg = static_cast<int32_t>(dst);
+                        ld.operands.push_back(src_addr);
+                        emit(std::move(ld));
+                        src_addr = Operand::vreg(dst, IRType::Ptr);
+                    }
+                }
+            } else if (cap.resolved_outer_field && this_param_vreg_ >= 0) {
+                Operand this_ptr =
+                    Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr);
+                src_addr =
+                    (cap.resolved_outer_field->offset == 0)
+                        ? this_ptr
+                        : emit_binary(
+                              Opcode::PtrAdd, IRType::Ptr, this_ptr,
+                              Operand::const_int(static_cast<int64_t>(cap.resolved_outer_field->offset),
+                                                 IRType::I64));
+                if (cap.resolved_outer_field->type &&
+                    cap.resolved_outer_field->type->is_reference()) {
+                    uint32_t dst = cur_fn_->new_vreg();
+                    Instruction ld;
+                    ld.op = Opcode::Load;
+                    ld.type = IRType::Ptr;
+                    ld.dst_vreg = static_cast<int32_t>(dst);
+                    ld.operands.push_back(src_addr);
+                    emit(std::move(ld));
+                    src_addr = Operand::vreg(dst, IRType::Ptr);
+                }
+            }
+            if (src_addr.is_none()) continue;
+            if (cap.by_ref) {
+                Instruction st_ref;
+                st_ref.op = Opcode::Store;
+                st_ref.type = IRType::Void;
+                st_ref.operands.push_back(fptr);
+                st_ref.operands.push_back(src_addr);
+                emit(std::move(st_ref));
+            } else if (auto* fst = dynamic_cast<const StructType*>(fi.type->unqualified())) {
+                if (cap.copy_ctor) {
+                    Instruction call;
+                    call.op = Opcode::Call;
+                    call.type = IRType::Void;
+                    call.callee_name = cap.copy_ctor->mangled_name;
+                    call.operands.push_back(fptr);
+                    call.operands.push_back(src_addr);
+                    emit(std::move(call));
+                } else {
+                    emit_memcpy(fptr, src_addr, fst->size_bytes());
+                }
+            } else {
+                IRType ft = map_type(fi.type);
+                uint32_t ld_r = cur_fn_->new_vreg();
+                Instruction ld;
+                ld.op = Opcode::Load;
+                ld.type = ft;
+                ld.dst_vreg = static_cast<int32_t>(ld_r);
+                ld.operands.push_back(src_addr);
+                emit(std::move(ld));
+                Instruction st_v;
+                st_v.op = Opcode::Store;
+                st_v.type = IRType::Void;
+                st_v.operands.push_back(fptr);
+                st_v.operands.push_back(Operand::vreg(ld_r, ft));
+                emit(std::move(st_v));
+            }
+        }
+        return;
+    }
+
     if (auto* c = dynamic_cast<const CallExpr*>(&expr)) {
         const auto* fn_type =
             c->resolved_callee ? dynamic_cast<const FunctionType*>(c->resolved_callee->resolved_type)
@@ -1474,12 +1584,200 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
         pop_dtor_scope(true);
         return;
     }
+    if (auto* rf = dynamic_cast<const RangeForStmt*>(&stmt)) {
+        push_dtor_scope();
+        size_t loop_depth = dtor_scopes_.size();
+
+        Operand beg_ptr = Operand::none();
+        Operand end_ptr = Operand::none();
+        uint32_t elem_sz =
+            rf->elem_type ? std::max<uint32_t>(rf->elem_type->size_bytes(), 1) : 1;
+
+        if (rf->is_array_range) {
+            Operand arr_addr = lower_lvalue_addr(*rf->range_expr);
+            if (arr_addr.is_none()) arr_addr = lower_expr(*rf->range_expr);
+            beg_ptr = arr_addr;
+            end_ptr = emit_binary(
+                Opcode::PtrAdd, IRType::Ptr, arr_addr,
+                Operand::const_int(static_cast<int64_t>(rf->array_count * elem_sz), IRType::I64));
+        } else if (rf->begin_method && rf->end_method) {
+            Operand obj_addr = lower_lvalue_addr(*rf->range_expr);
+            if (obj_addr.is_none()) {
+                if (auto* rst = dynamic_cast<const StructType*>(
+                        rf->resolved_range_type->strip_ref()->unqualified())) {
+                    uint32_t tmp =
+                        create_entry_alloca(IRType::Ptr, rst->size_bytes(), rst->align_bytes());
+                    obj_addr = Operand::vreg(tmp, IRType::Ptr);
+                    lower_struct_expr(*rf->range_expr, obj_addr);
+                    if (rst->effective_destructor() && !dtor_scopes_.empty()) {
+                        dtor_scopes_.back().push_back(DestructibleVar{tmp, rst});
+                    }
+                } else {
+                    obj_addr = lower_expr(*rf->range_expr);
+                }
+            }
+            Instruction cb;
+            cb.op = Opcode::Call;
+            cb.type = IRType::Ptr;
+            uint32_t bv = cur_fn_->new_vreg();
+            cb.dst_vreg = static_cast<int32_t>(bv);
+            cb.callee_name = rf->begin_method->mangled_name;
+            cb.operands.push_back(obj_addr);
+            emit(std::move(cb));
+            beg_ptr = Operand::vreg(bv, IRType::Ptr);
+
+            Instruction ce;
+            ce.op = Opcode::Call;
+            ce.type = IRType::Ptr;
+            uint32_t ev = cur_fn_->new_vreg();
+            ce.dst_vreg = static_cast<int32_t>(ev);
+            ce.callee_name = rf->end_method->mangled_name;
+            ce.operands.push_back(obj_addr);
+            emit(std::move(ce));
+            end_ptr = Operand::vreg(ev, IRType::Ptr);
+        }
+        flush_temp_dtors();
+
+        uint32_t cur_alloca = create_entry_alloca(IRType::Ptr, 8, 8);
+        Instruction st_beg;
+        st_beg.op = Opcode::Store;
+        st_beg.type = IRType::Void;
+        st_beg.operands.push_back(Operand::vreg(cur_alloca, IRType::Ptr));
+        st_beg.operands.push_back(beg_ptr);
+        emit(std::move(st_beg));
+
+        uint32_t end_alloca = create_entry_alloca(IRType::Ptr, 8, 8);
+        Instruction st_end;
+        st_end.op = Opcode::Store;
+        st_end.type = IRType::Void;
+        st_end.operands.push_back(Operand::vreg(end_alloca, IRType::Ptr));
+        st_end.operands.push_back(end_ptr);
+        emit(std::move(st_end));
+
+        uint32_t cond_bb = cur_fn_->add_block("rfor.cond");
+        uint32_t body_bb = cur_fn_->add_block("rfor.body");
+        uint32_t step_bb = cur_fn_->add_block("rfor.step");
+        uint32_t end_bb = cur_fn_->add_block("rfor.end");
+        emit_br(cond_bb);
+
+        cur_bb_ = cond_bb;
+        uint32_t cur_v = cur_fn_->new_vreg();
+        Instruction ld_c;
+        ld_c.op = Opcode::Load;
+        ld_c.type = IRType::Ptr;
+        ld_c.dst_vreg = static_cast<int32_t>(cur_v);
+        ld_c.operands.push_back(Operand::vreg(cur_alloca, IRType::Ptr));
+        emit(std::move(ld_c));
+
+        uint32_t end_v = cur_fn_->new_vreg();
+        Instruction ld_e;
+        ld_e.op = Opcode::Load;
+        ld_e.type = IRType::Ptr;
+        ld_e.dst_vreg = static_cast<int32_t>(end_v);
+        ld_e.operands.push_back(Operand::vreg(end_alloca, IRType::Ptr));
+        emit(std::move(ld_e));
+
+        Operand has_more = emit_binary(Opcode::ICmpNe, IRType::I1, Operand::vreg(cur_v, IRType::Ptr),
+                                       Operand::vreg(end_v, IRType::Ptr));
+        emit_cond_br(has_more, body_bb, end_bb);
+
+        cur_bb_ = body_bb;
+        push_dtor_scope();
+        if (rf->resolved_var && rf->resolved_var_type) {
+            Operand elem_ptr = Operand::vreg(cur_v, IRType::Ptr);
+            if (rf->resolved_var_type->is_reference()) {
+                uint32_t va = create_entry_alloca(IRType::Ptr, 8, 8);
+                local_allocas_[rf->resolved_var] = va;
+                Instruction st_ref;
+                st_ref.op = Opcode::Store;
+                st_ref.type = IRType::Void;
+                st_ref.operands.push_back(Operand::vreg(va, IRType::Ptr));
+                st_ref.operands.push_back(elem_ptr);
+                emit(std::move(st_ref));
+            } else if (auto* est =
+                           dynamic_cast<const StructType*>(rf->resolved_var_type->unqualified())) {
+                uint32_t va =
+                    create_entry_alloca(IRType::Ptr, est->size_bytes(), est->align_bytes());
+                local_allocas_[rf->resolved_var] = va;
+                Operand var_ptr = Operand::vreg(va, IRType::Ptr);
+                if (rf->elem_copy_ctor) {
+                    Instruction cc;
+                    cc.op = Opcode::Call;
+                    cc.type = IRType::Void;
+                    cc.callee_name = rf->elem_copy_ctor->mangled_name;
+                    cc.operands.push_back(var_ptr);
+                    cc.operands.push_back(elem_ptr);
+                    emit(std::move(cc));
+                } else {
+                    emit_memcpy(var_ptr, elem_ptr, est->size_bytes());
+                }
+                if (est->effective_destructor() && !dtor_scopes_.empty()) {
+                    dtor_scopes_.back().push_back(DestructibleVar{va, est});
+                }
+            } else {
+                IRType vt = map_type(rf->resolved_var_type);
+                uint32_t va = create_entry_alloca(vt, rf->resolved_var_type->size_bytes(),
+                                                  rf->resolved_var_type->align_bytes());
+                local_allocas_[rf->resolved_var] = va;
+                IRType et_ir = map_type(rf->elem_type);
+                uint32_t ev_r = cur_fn_->new_vreg();
+                Instruction ld_val;
+                ld_val.op = Opcode::Load;
+                ld_val.type = et_ir;
+                ld_val.dst_vreg = static_cast<int32_t>(ev_r);
+                ld_val.operands.push_back(elem_ptr);
+                emit(std::move(ld_val));
+                Operand coerced =
+                    coerce_to(Operand::vreg(ev_r, et_ir), rf->elem_type, rf->resolved_var_type);
+                Instruction st_v;
+                st_v.op = Opcode::Store;
+                st_v.type = IRType::Void;
+                st_v.operands.push_back(Operand::vreg(va, IRType::Ptr));
+                st_v.operands.push_back(coerced);
+                emit(std::move(st_v));
+            }
+        }
+
+        break_stack_.push_back(BranchTarget{end_bb, loop_depth});
+        continue_stack_.push_back(BranchTarget{step_bb, loop_depth});
+        lower_stmt(*rf->body);
+        if (!current_block_terminated()) {
+            pop_dtor_scope(true);
+            if (!current_block_terminated()) emit_br(step_bb);
+        } else {
+            dtor_scopes_.pop_back();
+        }
+        continue_stack_.pop_back();
+        break_stack_.pop_back();
+
+        cur_bb_ = step_bb;
+        uint32_t cur_s = cur_fn_->new_vreg();
+        Instruction ld_s;
+        ld_s.op = Opcode::Load;
+        ld_s.type = IRType::Ptr;
+        ld_s.dst_vreg = static_cast<int32_t>(cur_s);
+        ld_s.operands.push_back(Operand::vreg(cur_alloca, IRType::Ptr));
+        emit(std::move(ld_s));
+        Operand next_ptr =
+            emit_binary(Opcode::PtrAdd, IRType::Ptr, Operand::vreg(cur_s, IRType::Ptr),
+                        Operand::const_int(static_cast<int64_t>(elem_sz), IRType::I64));
+        Instruction st_n;
+        st_n.op = Opcode::Store;
+        st_n.type = IRType::Void;
+        st_n.operands.push_back(Operand::vreg(cur_alloca, IRType::Ptr));
+        st_n.operands.push_back(next_ptr);
+        emit(std::move(st_n));
+        emit_br(cond_bb);
+
+        cur_bb_ = end_bb;
+        pop_dtor_scope(true);
+        return;
+    }
     if (auto* sw = dynamic_cast<const SwitchStmt*>(&stmt)) {
         Operand cond_raw = lower_expr(*sw->cond);
         flush_temp_dtors();
-        Operand cond_val = coerce_ir(
-            cond_raw, sw->cond->resolved_type ? sw->cond->resolved_type->is_signed() : true,
-            IRType::I64);
+        Operand cond_val =
+            coerce_ir(cond_raw, type_is_signed(sw->cond->resolved_type), IRType::I64);
         if (sw->cases.empty()) {
             return;
         }
@@ -1580,13 +1878,25 @@ Operand IRBuilder::lower_lvalue_addr(const Expr& expr) {
     if (auto* id = dynamic_cast<const IdentifierExpr*>(&expr)) {
         if (id->resolved_member_field && this_param_vreg_ >= 0) {
             Operand this_ptr = Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr);
-            if (id->resolved_member_field->offset == 0) {
-                return this_ptr;
+            Operand fptr =
+                (id->resolved_member_field->offset == 0)
+                    ? this_ptr
+                    : emit_binary(
+                          Opcode::PtrAdd, IRType::Ptr, this_ptr,
+                          Operand::const_int(
+                              static_cast<int64_t>(id->resolved_member_field->offset), IRType::I64));
+            if (id->resolved_member_field->type &&
+                id->resolved_member_field->type->is_reference()) {
+                uint32_t dst = cur_fn_->new_vreg();
+                Instruction ld;
+                ld.op = Opcode::Load;
+                ld.type = IRType::Ptr;
+                ld.dst_vreg = static_cast<int32_t>(dst);
+                ld.operands.push_back(fptr);
+                emit(std::move(ld));
+                return Operand::vreg(dst, IRType::Ptr);
             }
-            return emit_binary(
-                Opcode::PtrAdd, IRType::Ptr, this_ptr,
-                Operand::const_int(static_cast<int64_t>(id->resolved_member_field->offset),
-                                   IRType::I64));
+            return fptr;
         }
         if (id->resolved_symbol && id->resolved_symbol->is_global) {
             uint32_t dst = cur_fn_->new_vreg();
@@ -1620,12 +1930,25 @@ Operand IRBuilder::lower_lvalue_addr(const Expr& expr) {
         if (obj_ptr.is_none()) {
             obj_ptr = lower_expr(*ma->object);
         }
-        if (!ma->resolved_field || ma->resolved_field->offset == 0) {
-            return obj_ptr;
+        Operand fptr =
+            (!ma->resolved_field || ma->resolved_field->offset == 0)
+                ? obj_ptr
+                : emit_binary(
+                      Opcode::PtrAdd, IRType::Ptr, obj_ptr,
+                      Operand::const_int(static_cast<int64_t>(ma->resolved_field->offset),
+                                         IRType::I64));
+        if (ma->resolved_field && ma->resolved_field->type &&
+            ma->resolved_field->type->is_reference()) {
+            uint32_t dst = cur_fn_->new_vreg();
+            Instruction ld;
+            ld.op = Opcode::Load;
+            ld.type = IRType::Ptr;
+            ld.dst_vreg = static_cast<int32_t>(dst);
+            ld.operands.push_back(fptr);
+            emit(std::move(ld));
+            return Operand::vreg(dst, IRType::Ptr);
         }
-        return emit_binary(
-            Opcode::PtrAdd, IRType::Ptr, obj_ptr,
-            Operand::const_int(static_cast<int64_t>(ma->resolved_field->offset), IRType::I64));
+        return fptr;
     }
     if (auto* u = dynamic_cast<const UnaryExpr*>(&expr)) {
         if (u->op == UnaryOp::Deref) {
@@ -2042,7 +2365,26 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
     if (auto* sz = dynamic_cast<const SizeofExpr*>(&expr)) {
         return Operand::const_int(static_cast<int64_t>(sz->evaluated_size), IRType::I64);
     }
+    if (auto* lam = dynamic_cast<const LambdaExpr*>(&expr)) {
+        const StructType* cst =
+            lam->closure_type
+                ? lam->closure_type
+                : (expr.resolved_type
+                       ? dynamic_cast<const StructType*>(expr.resolved_type->unqualified())
+                       : nullptr);
+        if (!cst) return Operand::none();
+        uint32_t tmp = create_entry_alloca(IRType::Ptr, cst->size_bytes(), cst->align_bytes());
+        Operand ptr = Operand::vreg(tmp, IRType::Ptr);
+        lower_struct_expr(*lam, ptr);
+        if (cst->effective_destructor()) {
+            temp_dtors_.push_back(DestructibleVar{tmp, cst});
+        }
+        return ptr;
+    }
     if (auto* id = dynamic_cast<const IdentifierExpr*>(&expr)) {
+        if (id->resolved_enum_value.has_value()) {
+            return Operand::const_int(*id->resolved_enum_value, map_type(id->resolved_type));
+        }
         Operand addr = lower_lvalue_addr(*id);
         if (expr.resolved_type &&
             (expr.resolved_type->strip_ref()->is_array() ||
@@ -2419,8 +2761,8 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
             }
         }
 
-        Operand lval = coerce_ir(lower_expr(*b->lhs), lt_ast->is_signed(), common_ir);
-        Operand rval = coerce_ir(lower_expr(*b->rhs), rt_ast->is_signed(), common_ir);
+        Operand lval = coerce_ir(lower_expr(*b->lhs), type_is_signed(lt_ast), common_ir);
+        Operand rval = coerce_ir(lower_expr(*b->rhs), type_is_signed(rt_ast), common_ir);
 
         if (common_ir == IRType::F64) {
             switch (b->op) {

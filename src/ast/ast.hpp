@@ -11,10 +11,12 @@
 namespace cppc {
 
 class Type;
+class EnumType;
 class StructType;
 struct FieldInfo;
 struct Symbol;
 struct FunctionDecl;
+struct StructDecl;
 struct Expr;
 
 // ============================================================
@@ -88,6 +90,10 @@ struct ResolvedTypeExpr : TypeExpr {
     const Type* resolved = nullptr;
 
     ResolvedTypeExpr(SourceSpan s, const Type* t) : resolved(t) { span = s; }
+};
+
+struct AutoTypeExpr : TypeExpr {
+    explicit AutoTypeExpr(SourceSpan s) { span = s; }
 };
 
 struct QualTypeExpr : TypeExpr {
@@ -184,6 +190,7 @@ struct IdentifierExpr : Expr {
     std::string name;
     Symbol* resolved_symbol = nullptr;
     const FieldInfo* resolved_member_field = nullptr;
+    std::optional<int64_t> resolved_enum_value;
 
     IdentifierExpr(SourceSpan s, std::string n, std::vector<std::string> ns = {},
                    bool global_qual = false)
@@ -523,6 +530,35 @@ struct ForStmt : Stmt {
     }
 };
 
+struct RangeForStmt : Stmt {
+    std::unique_ptr<TypeExpr> var_type;
+    std::string var_name;
+    SourceSpan var_span{};
+    std::unique_ptr<Expr> range_expr;
+    std::unique_ptr<Stmt> body;
+
+    Symbol* resolved_var = nullptr;
+    const Type* resolved_var_type = nullptr;
+    const Type* resolved_range_type = nullptr;
+    bool is_array_range = false;
+    uint64_t array_count = 0;
+    FunctionDecl* begin_method = nullptr;
+    FunctionDecl* end_method = nullptr;
+    const Type* iter_type = nullptr;
+    const Type* elem_type = nullptr;
+    FunctionDecl* elem_copy_ctor = nullptr;
+
+    RangeForStmt(SourceSpan s, std::unique_ptr<TypeExpr> vt, std::string vn, SourceSpan vsp,
+                 std::unique_ptr<Expr> re, std::unique_ptr<Stmt> b)
+        : var_type(std::move(vt)),
+          var_name(std::move(vn)),
+          var_span(vsp),
+          range_expr(std::move(re)),
+          body(std::move(b)) {
+        span = s;
+    }
+};
+
 struct BreakStmt : Stmt {
     explicit BreakStmt(SourceSpan s) { span = s; }
 };
@@ -540,6 +576,7 @@ struct ReturnStmt : Stmt {
 struct SwitchCase {
     SourceSpan span{};
     std::optional<int64_t> value;  // std::nullopt for default:
+    std::unique_ptr<Expr> value_expr;
     std::vector<std::unique_ptr<Stmt>> stmts;
 };
 
@@ -563,6 +600,33 @@ struct ParamDecl {
     std::string name;
     std::unique_ptr<Expr> default_value;
     Symbol* resolved_symbol = nullptr;
+};
+
+enum class CaptureDefault {
+    None,
+    ByValue,
+    ByRef,
+};
+
+struct LambdaCapture {
+    SourceSpan span{};
+    std::string name;
+    bool by_ref = false;
+    Symbol* resolved_outer_sym = nullptr;
+    const FieldInfo* resolved_outer_field = nullptr;
+    const Type* captured_type = nullptr;
+    FunctionDecl* copy_ctor = nullptr;
+};
+
+struct LambdaExpr : Expr {
+    CaptureDefault capture_default = CaptureDefault::None;
+    std::vector<LambdaCapture> captures;
+    std::vector<ParamDecl> params;
+    bool is_mutable = false;
+    std::unique_ptr<TypeExpr> return_type;
+    std::unique_ptr<BlockStmt> body;
+    StructDecl* synthesized_struct = nullptr;
+    const StructType* closure_type = nullptr;
 };
 
 enum class AccessSpecifier {
@@ -604,6 +668,7 @@ struct FunctionDecl {
     bool is_virtual = false;
     bool is_override = false;
     bool is_pure_virtual = false;
+    bool has_auto_return = false;
     int32_t vtable_index = -1;
     AccessSpecifier access = AccessSpecifier::Public;
     std::string owner_struct_name;
@@ -639,11 +704,29 @@ struct GlobalVarDecl {
     std::string mangled_name;
 };
 
+struct Enumerator {
+    SourceSpan span{};
+    std::string name;
+    std::unique_ptr<Expr> value;
+    int64_t resolved_value = 0;
+};
+
+struct EnumDecl {
+    SourceSpan span{};
+    std::string name;
+    bool is_scoped = false;
+    std::unique_ptr<TypeExpr> underlying_type;
+    std::vector<Enumerator> enumerators;
+    std::vector<std::string> namespace_path;
+    const EnumType* resolved_type = nullptr;
+};
+
 struct NamespaceDecl {
     SourceSpan span{};
     std::string name;
     std::vector<TypeAliasDecl> aliases;
     std::vector<UsingNamespaceDecl> using_directives;
+    std::vector<std::unique_ptr<EnumDecl>> enums;
     std::vector<std::unique_ptr<StructDecl>> structs;
     std::vector<std::unique_ptr<GlobalVarDecl>> globals;
     std::vector<std::unique_ptr<FunctionDecl>> functions;
@@ -653,6 +736,7 @@ struct NamespaceDecl {
 struct TranslationUnit {
     std::vector<TypeAliasDecl> aliases;
     std::vector<UsingNamespaceDecl> using_directives;
+    std::vector<std::unique_ptr<EnumDecl>> enums;
     std::vector<std::unique_ptr<StructDecl>> structs;
     std::vector<std::unique_ptr<GlobalVarDecl>> globals;
     std::vector<std::unique_ptr<FunctionDecl>> functions;

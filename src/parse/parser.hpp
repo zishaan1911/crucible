@@ -53,6 +53,7 @@ private:
     struct DeclContainer {
         std::vector<TypeAliasDecl>& aliases;
         std::vector<UsingNamespaceDecl>& using_directives;
+        std::vector<std::unique_ptr<EnumDecl>>& enums;
         std::vector<std::unique_ptr<StructDecl>>& structs;
         std::vector<std::unique_ptr<GlobalVarDecl>>& globals;
         std::vector<std::unique_ptr<FunctionDecl>>& functions;
@@ -65,6 +66,7 @@ private:
     void parse_namespace_into(DeclContainer target);
     void parse_struct_into(DeclContainer target,
                            std::vector<TemplateParam> template_params = {});
+    void parse_enum_into(DeclContainer target);
     std::vector<TemplateParam> parse_template_param_list();
     std::vector<TemplateArg> parse_template_arg_list();
     std::optional<UsingNamespaceDecl> parse_using_namespace();
@@ -97,6 +99,7 @@ private:
     std::unique_ptr<Expr> parse_unary_expr();
     std::unique_ptr<Expr> parse_postfix_expr();
     std::unique_ptr<Expr> parse_primary_expr();
+    std::unique_ptr<Expr> parse_lambda_expr();
 
     std::vector<Token> tokens_;
     DiagnosticEngine& diags_;
