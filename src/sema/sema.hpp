@@ -21,6 +21,7 @@ struct NamespaceScope {
     NamespaceScope* parent = nullptr;
     std::unordered_map<std::string, std::unique_ptr<NamespaceScope>> children;
     std::unordered_map<std::string, Symbol*> symbols;
+    std::unordered_map<std::string, EnumType*> enums;
     std::unordered_map<std::string, std::vector<FunctionDecl*>> overloads;
     std::unordered_map<std::string, StructDecl*> struct_templates;
     std::unordered_map<std::string, std::vector<FunctionDecl*>> func_templates;
@@ -96,6 +97,7 @@ private:
                             NamespaceScope* scope);
     void register_container(const std::vector<TypeAliasDecl>& aliases,
                             const std::vector<UsingNamespaceDecl>& usings,
+                            const std::vector<std::unique_ptr<EnumDecl>>& enums,
                             const std::vector<std::unique_ptr<StructDecl>>& structs,
                             const std::vector<std::unique_ptr<GlobalVarDecl>>& globals,
                             const std::vector<std::unique_ptr<FunctionDecl>>& functions,
@@ -103,6 +105,13 @@ private:
                             NamespaceScope* scope);
     void analyze_namespace_bodies(const NamespaceDecl& ns, NamespaceScope* scope);
 
+    void register_enum(EnumDecl& ed, NamespaceScope* ns_scope);
+    const EnumType* lookup_enum(const std::vector<std::string>& ns_parts,
+                                bool is_global_qualified, const std::string& name) const;
+    bool contains_auto(const TypeExpr* te) const;
+    const Type* deduce_auto_type(const TypeExpr* decl_te, const Type* init_type, SourceSpan sp);
+    const Type* substitute_auto(const TypeExpr* decl_te, const Type* deduced);
+    const Type* analyze_lambda(LambdaExpr& lam);
     void register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope);
     void analyze_struct_methods(StructDecl& sd);
     void register_alias(const TypeAliasDecl& al, NamespaceScope* ns_scope);
@@ -139,6 +148,12 @@ private:
     std::vector<std::pair<StructDecl*, NamespaceScope*>> pending_struct_bodies_;
     std::vector<std::pair<FunctionDecl*, NamespaceScope*>> pending_func_bodies_;
     size_t total_instantiations_ = 0;
+    size_t local_min_depth_ = 0;
+    bool deducing_return_type_ = false;
+    const Type* deduced_return_type_ = nullptr;
+    size_t lambda_counter_ = 0;
+    std::unordered_set<const FunctionDecl*> analyzed_functions_;
+    std::unordered_set<const FunctionDecl*> analyzing_functions_;
 };
 
 }  // namespace cppc
