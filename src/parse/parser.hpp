@@ -42,6 +42,7 @@ private:
     struct DeclContainer {
         std::vector<TypeAliasDecl>& aliases;
         std::vector<UsingNamespaceDecl>& using_directives;
+        std::vector<std::unique_ptr<StructDecl>>& structs;
         std::vector<std::unique_ptr<GlobalVarDecl>>& globals;
         std::vector<std::unique_ptr<FunctionDecl>>& functions;
         std::vector<std::unique_ptr<NamespaceDecl>>& namespaces;
@@ -50,12 +51,15 @@ private:
     void parse_container_item(DeclContainer target, bool is_extern_c);
     void parse_func_or_global_into(DeclContainer target, bool is_extern_c);
     void parse_namespace_into(DeclContainer target);
+    void parse_struct_into(DeclContainer target);
     std::optional<UsingNamespaceDecl> parse_using_namespace();
     std::optional<TypeAliasDecl> parse_typedef_decl();
     std::optional<TypeAliasDecl> parse_using_alias_decl();
     std::unique_ptr<FunctionDecl> parse_function_rest(
         SourceSpan start_span, std::unique_ptr<TypeExpr> ret_type, std::string name,
-        bool is_extern_c);
+        bool is_extern_c, bool allow_const_qualifier = false);
+    std::unique_ptr<FunctionDecl> parse_ctor_or_dtor(const std::string& struct_name,
+                                                     bool is_dtor, AccessSpecifier access);
     void register_alias_name(const std::string& name);
 
     std::unique_ptr<BlockStmt> parse_block();
