@@ -167,4 +167,18 @@ std::string Mangler::mangle_global(const std::vector<std::string>& ns_path,
     return ss.str();
 }
 
+std::string Mangler::mangle_vtable(const std::vector<std::string>& ns_path,
+                                   const std::string& struct_name) {
+    if (ns_path.empty()) {
+        return "_ZTV" + encode_len_name(struct_name);
+    }
+    std::ostringstream ss;
+    ss << "_ZTVN";
+    for (const auto& ns : ns_path) {
+        ss << encode_len_name(ns);
+    }
+    ss << encode_len_name(struct_name) << "E";
+    return ss.str();
+}
+
 }  // namespace cppc
