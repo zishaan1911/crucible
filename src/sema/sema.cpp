@@ -42,6 +42,50 @@ Access to_sema_access(AccessSpecifier a) {
     return Access::Public;
 }
 
+std::vector<FunctionDecl*> collect_struct_methods(const StructType* st,
+                                                  const std::string& name) {
+    std::vector<FunctionDecl*> result;
+    for (const StructType* cur = st; cur != nullptr; cur = cur->base()) {
+        for (FunctionDecl* m : cur->methods()) {
+            if (m->name == name) result.push_back(m);
+        }
+        if (!result.empty()) break;  // standard C++ name hiding
+    }
+    return result;
+}
+
+bool method_sigs_match(const FunctionDecl* d, const FunctionDecl* b) {
+    if (d->is_destructor || b->is_destructor) {
+        return d->is_destructor && b->is_destructor;
+    }
+    if (d->name != b->name || d->is_const_method != b->is_const_method) return false;
+    const auto* d_ft = dynamic_cast<const FunctionType*>(d->resolved_type);
+    const auto* b_ft = dynamic_cast<const FunctionType*>(b->resolved_type);
+    if (!d_ft || !b_ft) return false;
+    return d_ft->params() == b_ft->params();
+}
+
+bool is_covariant_return(const Type* d_ret, const Type* b_ret) {
+    if (d_ret == b_ret) return true;
+    if (auto* dp = dynamic_cast<const PointerType*>(d_ret)) {
+        if (auto* bp = dynamic_cast<const PointerType*>(b_ret)) {
+            if (dp->pointee()->is_const() != bp->pointee()->is_const()) return false;
+            const auto* d_st = dynamic_cast<const StructType*>(dp->pointee()->unqualified());
+            const auto* b_st = dynamic_cast<const StructType*>(bp->pointee()->unqualified());
+            return d_st && b_st && d_st->is_derived_from(b_st);
+        }
+    }
+    if (auto* dr = dynamic_cast<const ReferenceType*>(d_ret)) {
+        if (auto* br = dynamic_cast<const ReferenceType*>(b_ret)) {
+            if (dr->pointee()->is_const() != br->pointee()->is_const()) return false;
+            const auto* d_st = dynamic_cast<const StructType*>(dr->pointee()->unqualified());
+            const auto* b_st = dynamic_cast<const StructType*>(br->pointee()->unqualified());
+            return d_st && b_st && d_st->is_derived_from(b_st);
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 Sema::Sema(TypeArena& types, DiagnosticEngine& diags)
@@ -53,6 +97,10 @@ Sema::Sema(TypeArena& types, DiagnosticEngine& diags)
 bool Sema::check_access(Access acc, const StructType* owner, SourceSpan sp,
                         const std::string& what) {
     if (acc == Access::Public || current_struct_ == owner) {
+        return true;
+    }
+    if (acc == Access::Protected && current_struct_ && owner &&
+        current_struct_->is_derived_from(owner)) {
         return true;
     }
     diags_.error(sp, "'" + what + "' is " +
@@ -357,9 +405,15 @@ FunctionDecl* Sema::resolve_overload_exprs(const std::vector<FunctionDecl*>& can
                     ok = false;
                     break;
                 }
-                bool same_const =
-                    (ref->pointee()->is_const() == arg_types[i]->strip_ref()->is_const());
-                ranks.push_back(same_const ? ConvRank::Exact : ConvRank::Promotion);
+                const Type* ref_target = ref->pointee()->unqualified();
+                const Type* arg_u = arg_types[i]->base_type();
+                if (ref_target != arg_u) {
+                    ranks.push_back(ConvRank::Conversion);
+                } else {
+                    bool same_const =
+                        (ref->pointee()->is_const() == arg_types[i]->strip_ref()->is_const());
+                    ranks.push_back(same_const ? ConvRank::Exact : ConvRank::Promotion);
+                }
             } else {
                 const Type* dst_u = pt->unqualified();
                 const Type* src_d = decay_type(arg_types[i]);
@@ -564,7 +618,16 @@ bool Sema::is_assignable(const Type* dst, const Type* src) const {
             const Type* s_pt = sp->pointee();
             if (s_pt->is_const() && !d_pt->is_const()) return false;
             if (d_pt->is_void()) return true;
-            return d_pt->unqualified() == s_pt->unqualified();
+            if (d_pt->unqualified() == s_pt->unqualified()) return true;
+            const auto* d_st = dynamic_cast<const StructType*>(d_pt->unqualified());
+            const auto* s_st = dynamic_cast<const StructType*>(s_pt->unqualified());
+            if (d_st && s_st && s_st->is_derived_from(d_st)) return true;
+            return false;
+        }
+    }
+    if (const auto* d_st = dynamic_cast<const StructType*>(dst)) {
+        if (const auto* s_st = dynamic_cast<const StructType*>(src)) {
+            if (s_st->is_derived_from(d_st)) return true;
         }
     }
     return false;
@@ -577,13 +640,17 @@ bool Sema::can_bind_reference(const ReferenceType* ref_type, const Expr& init_ex
     const Type* dst_base = target->unqualified();
     if (src_base->is_error() || dst_base->is_error()) return true;
 
+    const auto* src_st = dynamic_cast<const StructType*>(src_base);
+    const auto* dst_st = dynamic_cast<const StructType*>(dst_base);
+    bool compatible_struct = (src_base == dst_base) || (src_st && dst_st && src_st->is_derived_from(dst_st));
+
     if (target->is_const()) {
-        return is_assignable(dst_base, init_type);
+        return compatible_struct || is_assignable(dst_base, init_type);
     }
     if (!is_modifiable_lvalue(&init_expr)) {
         return false;
     }
-    return src_base == dst_base;
+    return compatible_struct;
 }
 
 bool Sema::is_lvalue(const Expr* e) const {
@@ -612,6 +679,9 @@ bool Sema::is_lvalue(const Expr* e) const {
     }
     if (auto* mc = dynamic_cast<const MethodCallExpr*>(e)) {
         return mc->resolved_method && mc->resolved_type && mc->resolved_type->is_reference();
+    }
+    if (auto* cs = dynamic_cast<const CastExpr*>(e)) {
+        return cs->resolved_type && cs->resolved_type->is_reference();
     }
     if (auto* t = dynamic_cast<const TernaryExpr*>(e)) {
         return is_lvalue(t->then_expr.get()) && is_lvalue(t->else_expr.get()) &&
@@ -671,6 +741,31 @@ void Sema::register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope) 
     const StructType* prev_struct = current_struct_;
     current_struct_ = st;
 
+    const StructType* base_st = nullptr;
+    if (sd.base_type) {
+        const Type* bt = resolve_type_expr(sd.base_type.get());
+        base_st = dynamic_cast<const StructType*>(bt->unqualified());
+        if (!base_st || !base_st->is_complete()) {
+            diags_.error(sd.base_type->span, "base class '" + bt->to_string() +
+                                                 "' is not a complete struct/class type");
+            base_st = nullptr;
+        } else if (base_st == st) {
+            diags_.error(sd.base_type->span, "class '" + sd.name + "' cannot inherit from itself");
+            base_st = nullptr;
+        } else {
+            st->set_base(base_st, to_sema_access(sd.base_access));
+        }
+    }
+
+    bool needs_vptr = (base_st && base_st->has_vptr());
+    for (const auto& m : sd.methods) {
+        if (m->is_virtual) {
+            needs_vptr = true;
+            break;
+        }
+    }
+    st->set_has_vptr(needs_vptr);
+
     for (auto& fd : sd.fields) {
         const Type* ft = resolve_type_expr(fd.type.get());
         if (ft->is_void()) {
@@ -682,9 +777,12 @@ void Sema::register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope) 
                 diags_.error(fd.span, "field '" + fd.name + "' has incomplete type '" +
                                           fst->to_string() + "'");
                 ft = types_.error_type();
+            } else if (fst->is_abstract()) {
+                diags_.error(fd.span, "field '" + fd.name + "' has abstract class type '" +
+                                          fst->to_string() + "'");
             }
         }
-        if (st->find_field(fd.name)) {
+        if (st->find_own_field(fd.name)) {
             diags_.error(fd.span, "duplicate member '" + fd.name + "'");
             continue;
         }
@@ -702,7 +800,18 @@ void Sema::register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope) 
 
     for (auto& m : sd.methods) {
         m->owner_struct = st;
+        if (m->is_pure_virtual && !m->is_virtual) {
+            diags_.error(m->span, "pure specifier '= 0' requires 'virtual' function");
+        }
         const Type* ret_type = resolve_type_expr(m->return_type.get());
+        if (!ret_type->is_reference()) {
+            if (auto* rst = dynamic_cast<const StructType*>(ret_type->unqualified())) {
+                if (rst->is_abstract()) {
+                    diags_.error(m->span, "return type cannot be abstract class '" +
+                                              rst->to_string() + "'");
+                }
+            }
+        }
         std::vector<const Type*> param_types;
         param_types.reserve(m->params.size());
         bool seen_default = false;
@@ -719,6 +828,14 @@ void Sema::register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope) 
             if (pt->is_void()) {
                 diags_.error(p.span, "parameter cannot have type 'void'");
                 pt = types_.error_type();
+            }
+            if (!pt->is_reference()) {
+                if (auto* pst = dynamic_cast<const StructType*>(pt->unqualified())) {
+                    if (pst->is_abstract()) {
+                        diags_.error(p.span, "parameter cannot have abstract class type '" +
+                                                  pst->to_string() + "'");
+                    }
+                }
             }
             if (p.default_value) {
                 seen_default = true;
@@ -745,6 +862,54 @@ void Sema::register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope) 
             }
         } else {
             st->methods().push_back(m.get());
+        }
+    }
+
+    if (base_st) {
+        st->vtable() = base_st->vtable();
+    }
+    for (auto& m : sd.methods) {
+        if (m->is_constructor) continue;
+        int32_t found_slot = -1;
+        for (size_t slot = 0; slot < st->vtable().size(); ++slot) {
+            if (method_sigs_match(m.get(), st->vtable()[slot])) {
+                found_slot = static_cast<int32_t>(slot);
+                break;
+            }
+        }
+        if (found_slot >= 0) {
+            FunctionDecl* base_m = st->vtable()[static_cast<size_t>(found_slot)];
+            if (!m->is_destructor) {
+                const auto* d_ft = dynamic_cast<const FunctionType*>(m->resolved_type);
+                const auto* b_ft = dynamic_cast<const FunctionType*>(base_m->resolved_type);
+                if (d_ft && b_ft && !is_covariant_return(d_ft->return_type(), b_ft->return_type())) {
+                    diags_.error(m->span, "virtual function '" + m->name +
+                                              "' has incompatible return type overriding base");
+                }
+            }
+            m->is_virtual = true;
+            m->vtable_index = found_slot;
+            st->vtable()[static_cast<size_t>(found_slot)] = m.get();
+        } else {
+            if (m->is_override) {
+                diags_.error(m->span, "method '" + m->name +
+                                          "' marked 'override' does not override any virtual method");
+            }
+            if (m->is_virtual) {
+                m->vtable_index = static_cast<int32_t>(st->vtable().size());
+                st->vtable().push_back(m.get());
+            }
+        }
+    }
+
+    if (st->has_vptr() || !st->vtable().empty()) {
+        st->set_has_vptr(true);
+        st->set_vtable_symbol(Mangler::mangle_vtable(sd.namespace_path, sd.name));
+        for (FunctionDecl* vf : st->vtable()) {
+            if (vf->is_pure_virtual) {
+                st->set_abstract(true);
+                break;
+            }
         }
     }
 
@@ -930,6 +1095,14 @@ void Sema::register_global(GlobalVarDecl& gv, NamespaceScope* ns_scope) {
 
 void Sema::register_function(FunctionDecl& fn, NamespaceScope* ns_scope) {
     const Type* ret_type = resolve_type_expr(fn.return_type.get());
+    if (!ret_type->is_reference()) {
+        if (auto* rst = dynamic_cast<const StructType*>(ret_type->unqualified())) {
+            if (rst->is_abstract()) {
+                diags_.error(fn.span, "return type cannot be abstract class '" +
+                                          rst->to_string() + "'");
+            }
+        }
+    }
     std::vector<const Type*> param_types;
     param_types.reserve(fn.params.size());
     bool seen_default = false;
@@ -947,6 +1120,14 @@ void Sema::register_function(FunctionDecl& fn, NamespaceScope* ns_scope) {
         if (pt->is_void()) {
             diags_.error(p.span, "parameter cannot have type 'void'");
             pt = types_.error_type();
+        }
+        if (!pt->is_reference()) {
+            if (auto* pst = dynamic_cast<const StructType*>(pt->unqualified())) {
+                if (pst->is_abstract()) {
+                    diags_.error(p.span, "parameter cannot have abstract class type '" +
+                                             pst->to_string() + "'");
+                }
+            }
         }
         if (p.default_value) {
             seen_default = true;
@@ -1047,7 +1228,28 @@ void Sema::analyze_function(FunctionDecl& fn) {
                 diags_.error(mi.span, "duplicate member initializer '" + mi.field_name + "'");
                 continue;
             }
-            const FieldInfo* fi = current_struct_->find_field(mi.field_name);
+            if (current_struct_->base() && mi.field_name == current_struct_->base()->name()) {
+                mi.is_base_init = true;
+                const StructType* base_st = current_struct_->base();
+                std::vector<const Type*> arg_ts;
+                for (auto& a : mi.args) {
+                    arg_ts.push_back(analyze_expr(*a));
+                }
+                if (!base_st->ctors().empty()) {
+                    FunctionDecl* chosen = resolve_overload(base_st->ctors(), mi.args, arg_ts,
+                                                            mi.span, base_st->name());
+                    if (chosen) {
+                        check_access(to_sema_access(chosen->access), base_st, mi.span,
+                                     base_st->name());
+                        mi.resolved_ctor = chosen;
+                    }
+                } else if (!mi.args.empty()) {
+                    diags_.error(mi.span, "no matching constructor for base class '" +
+                                              base_st->to_string() + "'");
+                }
+                continue;
+            }
+            const FieldInfo* fi = current_struct_->find_own_field(mi.field_name);
             if (!fi) {
                 diags_.error(mi.span, "class '" + current_struct_->name() +
                                           "' does not have any field named '" + mi.field_name + "'");
@@ -1060,7 +1262,8 @@ void Sema::analyze_function(FunctionDecl& fn) {
             }
             if (auto* sub_st = dynamic_cast<const StructType*>(fi->type->unqualified())) {
                 if (!sub_st->ctors().empty()) {
-                    resolve_overload(sub_st->ctors(), mi.args, arg_ts, mi.span, sub_st->name());
+                    mi.resolved_ctor =
+                        resolve_overload(sub_st->ctors(), mi.args, arg_ts, mi.span, sub_st->name());
                 } else if (mi.args.size() == 1 &&
                            !is_assignable(fi->type, arg_ts[0])) {
                     diags_.error(mi.span, "incompatible member initializer for '" + mi.field_name + "'");
@@ -1271,6 +1474,10 @@ void Sema::analyze_var_decl(VarDeclStmt& decl) {
         }
 
         const auto* st = dynamic_cast<const StructType*>(var_type->unqualified());
+        if (st && st->is_abstract() && !var_type->is_reference()) {
+            diags_.error(item.span,
+                         "cannot declare variable of abstract class '" + st->to_string() + "'");
+        }
 
         if (item.is_direct_init) {
             std::vector<const Type*> arg_ts;
@@ -1469,7 +1676,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
             return expr.resolved_type;
         }
         if (current_struct_ && !id->is_global_qualified && id->ns_parts.empty()) {
-            if (const FieldInfo* fi = current_struct_->find_field(id->name)) {
+            auto [fi, owner] = current_struct_->find_field_with_owner(id->name);
+            if (fi) {
+                check_access(fi->access, owner, id->span, id->name);
                 id->resolved_member_field = fi;
                 expr.resolved_type =
                     current_method_const_ ? types_.get_const_type(fi->type) : fi->type;
@@ -1510,14 +1719,14 @@ const Type* Sema::analyze_expr(Expr& expr) {
             st = static_cast<const StructType*>(stripped->unqualified());
         }
 
-        const FieldInfo* fi = st->find_field(ma->member_name);
+        auto [fi, owner] = st->find_field_with_owner(ma->member_name);
         if (!fi) {
             diags_.error(ma->span, "no member named '" + ma->member_name + "' in '" +
                                        st->to_string() + "'");
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
-        check_access(fi->access, st, ma->span, ma->member_name);
+        check_access(fi->access, owner, ma->span, ma->member_name);
         ma->resolved_field = fi;
         expr.resolved_type = obj_const ? types_.get_const_type(fi->type) : fi->type;
         return expr.resolved_type;
@@ -1559,10 +1768,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
             st = static_cast<const StructType*>(stripped->unqualified());
         }
 
-        std::vector<FunctionDecl*> cands;
-        for (FunctionDecl* m : st->methods()) {
-            if (m->name == mc->method_name) cands.push_back(m);
-        }
+        std::vector<FunctionDecl*> cands = collect_struct_methods(st, mc->method_name);
         if (cands.empty()) {
             diags_.error(mc->span, "no member named '" + mc->method_name + "' in '" +
                                        st->to_string() + "'");
@@ -1575,7 +1781,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
-        check_access(to_sema_access(chosen->access), st, mc->span, mc->method_name);
+        check_access(to_sema_access(chosen->access),
+                     chosen->owner_struct ? chosen->owner_struct : st, mc->span,
+                     mc->method_name);
         if (obj_const && !chosen->is_const_method) {
             diags_.error(mc->span, "cannot call non-const method '" + mc->method_name +
                                        "' on const object");
@@ -1601,6 +1809,11 @@ const Type* Sema::analyze_expr(Expr& expr) {
         const auto* st = dynamic_cast<const StructType*>(t->unqualified());
         if (!st) {
             diags_.error(ce->span, "'" + t->to_string() + "' is not a struct/class type");
+            expr.resolved_type = types_.error_type();
+            return expr.resolved_type;
+        }
+        if (st->is_abstract()) {
+            diags_.error(ce->span, "cannot instantiate abstract class '" + st->to_string() + "'");
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
@@ -1646,6 +1859,12 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 return expr.resolved_type;
             }
             if (const auto* struct_t = dynamic_cast<const StructType*>(et->unqualified())) {
+                if (struct_t->is_abstract()) {
+                    diags_.error(ne->span, "cannot allocate object of abstract class '" +
+                                               struct_t->to_string() + "'");
+                    expr.resolved_type = types_.error_type();
+                    return expr.resolved_type;
+                }
                 if (!struct_t->ctors().empty()) {
                     std::vector<const Expr*> empty_args;
                     std::vector<const Type*> empty_ts;
@@ -1673,6 +1892,12 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 return expr.resolved_type;
             }
             if (const auto* struct_t = dynamic_cast<const StructType*>(et->unqualified())) {
+                if (struct_t->is_abstract()) {
+                    diags_.error(ne->span, "cannot allocate object of abstract class '" +
+                                               struct_t->to_string() + "'");
+                    expr.resolved_type = types_.error_type();
+                    return expr.resolved_type;
+                }
                 if (!struct_t->ctors().empty()) {
                     FunctionDecl* chosen = resolve_overload(struct_t->ctors(), ne->args, arg_ts,
                                                             ne->span, struct_t->name());
@@ -1727,8 +1952,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
         }
         de->elem_type = pt->pointee();
         if (const auto* st = dynamic_cast<const StructType*>(pt->pointee()->unqualified())) {
-            if (FunctionDecl* dtor = st->destructor()) {
-                check_access(to_sema_access(dtor->access), st, de->span, dtor->name);
+            if (FunctionDecl* dtor = st->effective_destructor()) {
+                check_access(to_sema_access(dtor->access),
+                             dtor->owner_struct ? dtor->owner_struct : st, de->span, dtor->name);
                 de->resolved_dtor = dtor;
             }
         }
@@ -1773,6 +1999,15 @@ const Type* Sema::analyze_expr(Expr& expr) {
                    ((dst_base->is_pointer() && src_decayed->is_integer()) ||
                     (dst_base->is_integer() && src_decayed->is_pointer()))) {
             ok = true;
+        } else if (target->is_reference()) {
+            const auto* dst_st =
+                dynamic_cast<const StructType*>(target->strip_ref()->unqualified());
+            const auto* src_st = dynamic_cast<const StructType*>(src->strip_ref()->unqualified());
+            if (dst_st && src_st &&
+                (dst_st->is_derived_from(src_st) || src_st->is_derived_from(dst_st)) &&
+                is_lvalue(cs->operand.get())) {
+                ok = true;
+            }
         }
         if (!ok) {
             diags_.error(cs->span, "cannot cast from '" + src->to_string() + "' to '" +
@@ -1793,10 +2028,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
         if (bt_raw->strip_ref()->is_struct()) {
             const Type* stripped = bt_raw->strip_ref();
             const auto* st = static_cast<const StructType*>(stripped->unqualified());
-            std::vector<FunctionDecl*> cands;
-            for (FunctionDecl* m : st->methods()) {
-                if (m->name == "operator[]") cands.push_back(m);
-            }
+            std::vector<FunctionDecl*> cands = collect_struct_methods(st, "operator[]");
             if (cands.empty()) {
                 diags_.error(sub->span, "type '" + stripped->to_string() +
                                             "' does not provide a subscript operator");
@@ -1811,7 +2043,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 expr.resolved_type = types_.error_type();
                 return expr.resolved_type;
             }
-            check_access(to_sema_access(chosen->access), st, sub->span, "operator[]");
+            check_access(to_sema_access(chosen->access),
+                         chosen->owner_struct ? chosen->owner_struct : st, sub->span,
+                         "operator[]");
             if (stripped->is_const() && !chosen->is_const_method) {
                 diags_.error(sub->span, "cannot call non-const 'operator[]' on const object");
             }
@@ -1951,9 +2185,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 const Type* stripped = lt_raw->strip_ref();
                 lhs_const = stripped->is_const();
                 lst = static_cast<const StructType*>(stripped->unqualified());
-                for (FunctionDecl* m : lst->methods()) {
-                    if (m->name == op_name) member_cands.push_back(m);
-                }
+                member_cands = collect_struct_methods(lst, op_name);
             }
             if (!member_cands.empty()) {
                 std::vector<const Expr*> rhs_exprs{b->rhs.get()};
@@ -1962,7 +2194,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     resolve_overload_exprs(member_cands, rhs_exprs, rhs_types, b->span, op_name,
                                            false, lhs_const);
                 if (chosen) {
-                    check_access(to_sema_access(chosen->access), lst, b->span, op_name);
+                    check_access(to_sema_access(chosen->access),
+                                 chosen->owner_struct ? chosen->owner_struct : lst, b->span,
+                                 op_name);
                     if (lhs_const && !chosen->is_const_method) {
                         diags_.error(b->span, "cannot call non-const '" + op_name +
                                                   "' on const object");
@@ -2266,10 +2500,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 expr.resolved_type = types_.error_type();
                 return expr.resolved_type;
             }
-            std::vector<FunctionDecl*> op_cands;
-            for (FunctionDecl* m : st->methods()) {
-                if (m->name == "operator()") op_cands.push_back(m);
-            }
+            std::vector<FunctionDecl*> op_cands = collect_struct_methods(st, "operator()");
             if (op_cands.empty()) {
                 diags_.error(c->span,
                              "type '" + stripped->to_string() + "' does not define 'operator()'");
@@ -2282,7 +2513,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 expr.resolved_type = types_.error_type();
                 return expr.resolved_type;
             }
-            check_access(to_sema_access(chosen->access), st, c->span, "operator()");
+            check_access(to_sema_access(chosen->access),
+                         chosen->owner_struct ? chosen->owner_struct : st, c->span,
+                         "operator()");
             if (stripped->is_const() && !chosen->is_const_method) {
                 diags_.error(c->span, "cannot call non-const 'operator()' on const object");
             }
@@ -2303,12 +2536,52 @@ const Type* Sema::analyze_expr(Expr& expr) {
             return invoke_functor(ct);
         }
 
+        // Check qualified base method call: Base::foo(...)
+        if (current_struct_ && !id_callee->is_global_qualified && id_callee->ns_parts.size() == 1) {
+            const StructType* anc = nullptr;
+            for (const StructType* cur = current_struct_; cur != nullptr; cur = cur->base()) {
+                if (cur->name() == id_callee->ns_parts[0]) {
+                    anc = cur;
+                    break;
+                }
+            }
+            if (anc) {
+                std::vector<FunctionDecl*> qual_cands =
+                    collect_struct_methods(anc, id_callee->name);
+                if (!qual_cands.empty()) {
+                    if (arg_error) {
+                        expr.resolved_type = types_.error_type();
+                        return expr.resolved_type;
+                    }
+                    FunctionDecl* chosen =
+                        resolve_overload(qual_cands, c->args, arg_types, c->span, id_callee->name,
+                                         true, current_method_const_);
+                    if (!chosen) {
+                        expr.resolved_type = types_.error_type();
+                        return expr.resolved_type;
+                    }
+                    check_access(to_sema_access(chosen->access),
+                                 chosen->owner_struct ? chosen->owner_struct : anc, c->span,
+                                 id_callee->name);
+                    if (current_method_const_ && !chosen->is_const_method) {
+                        diags_.error(c->span, "cannot call non-const method '" + id_callee->name +
+                                                  "' from const method");
+                    }
+                    c->resolved_callee = chosen;
+                    c->is_implicit_this_call = true;
+                    c->is_nonvirtual_call = true;
+                    const auto* fn_type =
+                        dynamic_cast<const FunctionType*>(chosen->resolved_type);
+                    expr.resolved_type = fn_type ? fn_type->return_type() : types_.error_type();
+                    return expr.resolved_type;
+                }
+            }
+        }
+
         // Check implicit `this` method call inside a class/struct method
         if (current_struct_ && !id_callee->is_global_qualified && id_callee->ns_parts.empty()) {
-            std::vector<FunctionDecl*> method_cands;
-            for (FunctionDecl* m : current_struct_->methods()) {
-                if (m->name == id_callee->name) method_cands.push_back(m);
-            }
+            std::vector<FunctionDecl*> method_cands =
+                collect_struct_methods(current_struct_, id_callee->name);
             if (!method_cands.empty()) {
                 if (arg_error) {
                     expr.resolved_type = types_.error_type();
@@ -2321,6 +2594,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     expr.resolved_type = types_.error_type();
                     return expr.resolved_type;
                 }
+                check_access(to_sema_access(chosen->access),
+                             chosen->owner_struct ? chosen->owner_struct : current_struct_,
+                             c->span, id_callee->name);
                 if (current_method_const_ && !chosen->is_const_method) {
                     diags_.error(c->span, "cannot call non-const method '" + id_callee->name +
                                               "' from const method");
