@@ -39,6 +39,14 @@ private:
     void lower_call_args(const FunctionType* fn_type, const FunctionDecl* callee,
                          const std::vector<std::unique_ptr<Expr>>& args,
                          std::vector<Operand>& out_operands);
+    void lower_call_arg_ptrs(const FunctionType* fn_type, const FunctionDecl* callee,
+                             const std::vector<const Expr*>& args,
+                             std::vector<Operand>& out_operands);
+    Operand lower_call_raw(const CallExpr& c);
+    Operand lower_method_call_raw(const MethodCallExpr& mc);
+    Operand lower_op_call_raw(const FunctionDecl* op_fn, bool is_member, const Expr* lhs,
+                              const Expr* rhs);
+    Operand load_if_scalar_ref(Operand val, const Type* ast_type);
 
     Operand coerce_to(Operand val, const Type* from_t, const Type* to_t);
     Operand coerce_ir(Operand val, bool src_signed, IRType target);
@@ -85,6 +93,7 @@ private:
     std::vector<BranchTarget> continue_stack_;
     std::vector<std::vector<DestructibleVar>> dtor_scopes_;
     std::vector<DestructibleVar> temp_dtors_;
+    bool needs_rt_alloc_decls_ = false;
 };
 
 }  // namespace cppc
