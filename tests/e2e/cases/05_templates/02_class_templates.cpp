@@ -21,6 +21,10 @@ public:
     Box combine(const Box& other) const {
         return Box(val_ + other.val_);
     }
+
+    Box operator+(const Box& other) const {
+        return Box(val_ + other.val_);
+    }
 };
 
 template <typename T, int N>
