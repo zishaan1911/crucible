@@ -109,32 +109,59 @@ NamespaceScope* Sema::resolve_namespace_path(const std::vector<std::string>& par
     return cur;
 }
 
+NamespaceScope* Sema::find_qualified_namespace(const std::vector<std::string>& ns_parts,
+                                               bool is_global_qualified) const {
+    if (is_global_qualified) {
+        NamespaceScope* cur = root_ns_.get();
+        for (const auto& p : ns_parts) {
+            auto it = cur->children.find(p);
+            if (it == cur->children.end()) return nullptr;
+            cur = it->second.get();
+        }
+        return cur;
+    }
+    if (ns_parts.empty()) {
+        return current_ns_;
+    }
+
+    NamespaceScope* cur = nullptr;
+    for (NamespaceScope* sc = current_ns_; !cur && sc != nullptr; sc = sc->parent) {
+        auto it = sc->children.find(ns_parts[0]);
+        if (it != sc->children.end()) {
+            cur = it->second.get();
+            break;
+        }
+        for (NamespaceScope* uns : sc->using_namespaces) {
+            auto uit = uns->children.find(ns_parts[0]);
+            if (uit != uns->children.end()) {
+                cur = uit->second.get();
+                break;
+            }
+        }
+    }
+    for (auto bit = block_using_stack_.rbegin(); !cur && bit != block_using_stack_.rend(); ++bit) {
+        for (NamespaceScope* uns : *bit) {
+            auto uit = uns->children.find(ns_parts[0]);
+            if (uit != uns->children.end()) {
+                cur = uit->second.get();
+                break;
+            }
+        }
+    }
+    if (!cur) return nullptr;
+    for (size_t i = 1; i < ns_parts.size(); ++i) {
+        auto it = cur->children.find(ns_parts[i]);
+        if (it == cur->children.end()) return nullptr;
+        cur = it->second.get();
+    }
+    return cur;
+}
+
 Symbol* Sema::lookup_symbol(const std::vector<std::string>& ns_parts, bool is_global_qualified,
                             const std::string& name) {
     if (is_global_qualified || !ns_parts.empty()) {
-        // Resolve without emitting error here; caller emits if nullptr
-        NamespaceScope* cur = is_global_qualified ? root_ns_.get() : nullptr;
-        if (!is_global_qualified) {
-            for (NamespaceScope* sc = current_ns_; sc != nullptr; sc = sc->parent) {
-                auto it = sc->children.find(ns_parts[0]);
-                if (it != sc->children.end()) {
-                    cur = it->second.get();
-                    break;
-                }
-            }
-            if (!cur) return nullptr;
-            for (size_t i = 1; i < ns_parts.size(); ++i) {
-                auto it = cur->children.find(ns_parts[i]);
-                if (it == cur->children.end()) return nullptr;
-                cur = it->second.get();
-            }
-        } else {
-            for (const auto& p : ns_parts) {
-                auto it = cur->children.find(p);
-                if (it == cur->children.end()) return nullptr;
-                cur = it->second.get();
-            }
-        }
+        NamespaceScope* cur = find_qualified_namespace(ns_parts, is_global_qualified);
+        if (!cur) return nullptr;
         auto sit = cur->symbols.find(name);
         return (sit != cur->symbols.end()) ? sit->second : nullptr;
     }
@@ -185,28 +212,7 @@ std::vector<FunctionDecl*> Sema::collect_overload_candidates(
     };
 
     if (is_global_qualified || !ns_parts.empty()) {
-        NamespaceScope* cur = is_global_qualified ? root_ns_.get() : nullptr;
-        if (!is_global_qualified) {
-            for (NamespaceScope* sc = current_ns_; sc != nullptr; sc = sc->parent) {
-                auto it = sc->children.find(ns_parts[0]);
-                if (it != sc->children.end()) {
-                    cur = it->second.get();
-                    break;
-                }
-            }
-            if (!cur) return result;
-            for (size_t i = 1; i < ns_parts.size(); ++i) {
-                auto it = cur->children.find(ns_parts[i]);
-                if (it == cur->children.end()) return result;
-                cur = it->second.get();
-            }
-        } else {
-            for (const auto& p : ns_parts) {
-                auto it = cur->children.find(p);
-                if (it == cur->children.end()) return result;
-                cur = it->second.get();
-            }
-        }
+        NamespaceScope* cur = find_qualified_namespace(ns_parts, is_global_qualified);
         add_from_ns(cur);
         return result;
     }
