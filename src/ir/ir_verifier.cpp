@@ -371,6 +371,19 @@ bool IRVerifier::verify_function(const IRFunction& fn, std::string* err_out) {
                         return fail(err_out, "non-void call must produce a vreg in @" + fn.name);
                     }
                     break;
+                case Opcode::CallIndirect:
+                    if (inst.operands.empty() || inst.operands[0].type != IRType::Ptr) {
+                        return fail(err_out, "call_indirect requires ptr target in @" + fn.name);
+                    }
+                    if (inst.type == IRType::Void && inst.dst_vreg >= 0) {
+                        return fail(err_out,
+                                    "void call_indirect cannot produce a vreg in @" + fn.name);
+                    }
+                    if (inst.type != IRType::Void && inst.dst_vreg < 0) {
+                        return fail(err_out,
+                                    "non-void call_indirect must produce a vreg in @" + fn.name);
+                    }
+                    break;
                 case Opcode::Br:
                     if (!inst.operands.empty()) {
                         return fail(err_out, "br must have no operands in @" + fn.name);
