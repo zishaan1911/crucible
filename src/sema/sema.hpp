@@ -36,6 +36,8 @@ private:
                             const Type* init_type) const;
     bool is_lvalue(const Expr* e) const;
     bool is_modifiable_lvalue(const Expr* e) const;
+    bool check_access(Access acc, const StructType* owner, SourceSpan sp,
+                      const std::string& what);
 
     NamespaceScope* get_or_create_child_ns(NamespaceScope* parent, const std::string& name);
     NamespaceScope* resolve_namespace_path(const std::vector<std::string>& parts,
@@ -54,14 +56,20 @@ private:
 
     void predeclare_namespaces(const std::vector<std::unique_ptr<NamespaceDecl>>& nss,
                                NamespaceScope* parent);
+    void predeclare_structs(const std::vector<std::unique_ptr<StructDecl>>& structs,
+                            const std::vector<std::unique_ptr<NamespaceDecl>>& nss,
+                            NamespaceScope* scope);
     void register_container(const std::vector<TypeAliasDecl>& aliases,
                             const std::vector<UsingNamespaceDecl>& usings,
+                            const std::vector<std::unique_ptr<StructDecl>>& structs,
                             const std::vector<std::unique_ptr<GlobalVarDecl>>& globals,
                             const std::vector<std::unique_ptr<FunctionDecl>>& functions,
                             const std::vector<std::unique_ptr<NamespaceDecl>>& sub_nss,
                             NamespaceScope* scope);
     void analyze_namespace_bodies(const NamespaceDecl& ns, NamespaceScope* scope);
 
+    void register_struct_definition(StructDecl& sd, NamespaceScope* ns_scope);
+    void analyze_struct_methods(StructDecl& sd);
     void register_alias(const TypeAliasDecl& al, NamespaceScope* ns_scope);
     void register_global(GlobalVarDecl& gv, NamespaceScope* ns_scope);
     void register_function(FunctionDecl& fn, NamespaceScope* ns_scope);
@@ -81,6 +89,8 @@ private:
     NamespaceScope* current_ns_ = nullptr;
     std::vector<std::vector<NamespaceScope*>> block_using_stack_;
 
+    const StructType* current_struct_ = nullptr;
+    bool current_method_const_ = false;
     const Type* current_return_type_ = nullptr;
     std::string current_function_name_;
     int break_depth_ = 0;
