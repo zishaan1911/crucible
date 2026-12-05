@@ -513,6 +513,46 @@ Operand IRBuilder::lower_lvalue_addr(const Expr& expr) {
             return lower_expr(*c);
         }
     }
+    if (auto* t = dynamic_cast<const TernaryExpr*>(&expr)) {
+        uint32_t tmp_ptr = create_entry_alloca(IRType::Ptr, 8, 8);
+        Operand cond = to_bool(lower_expr(*t->cond));
+        uint32_t then_bb = cur_fn_->add_block("ltern.then");
+        uint32_t else_bb = cur_fn_->add_block("ltern.else");
+        uint32_t merge_bb = cur_fn_->add_block("ltern.end");
+        emit_cond_br(cond, then_bb, else_bb);
+
+        cur_bb_ = then_bb;
+        {
+            Operand ta = lower_lvalue_addr(*t->then_expr);
+            Instruction st;
+            st.op = Opcode::Store;
+            st.type = IRType::Void;
+            st.operands.push_back(Operand::vreg(tmp_ptr, IRType::Ptr));
+            st.operands.push_back(ta);
+            emit(std::move(st));
+            emit_br(merge_bb);
+        }
+        cur_bb_ = else_bb;
+        {
+            Operand ea = lower_lvalue_addr(*t->else_expr);
+            Instruction st;
+            st.op = Opcode::Store;
+            st.type = IRType::Void;
+            st.operands.push_back(Operand::vreg(tmp_ptr, IRType::Ptr));
+            st.operands.push_back(ea);
+            emit(std::move(st));
+            emit_br(merge_bb);
+        }
+        cur_bb_ = merge_bb;
+        uint32_t dst = cur_fn_->new_vreg();
+        Instruction ld;
+        ld.op = Opcode::Load;
+        ld.type = IRType::Ptr;
+        ld.dst_vreg = static_cast<int32_t>(dst);
+        ld.operands.push_back(Operand::vreg(tmp_ptr, IRType::Ptr));
+        emit(std::move(ld));
+        return Operand::vreg(dst, IRType::Ptr);
+    }
     return Operand::none();
 }
 
