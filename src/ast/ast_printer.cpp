@@ -1,0 +1,239 @@
+#include "ast/ast_printer.hpp"
+
+#include <sstream>
+
+namespace cppc {
+
+namespace {
+
+const char* unary_op_str(UnaryOp op) {
+    switch (op) {
+        case UnaryOp::Neg: return "-";
+        case UnaryOp::Pos: return "+";
+        case UnaryOp::LogicalNot: return "!";
+        case UnaryOp::BitNot: return "~";
+        case UnaryOp::PreInc: return "++(pre)";
+        case UnaryOp::PreDec: return "--(pre)";
+        case UnaryOp::PostInc: return "(post)++";
+        case UnaryOp::PostDec: return "(post)--";
+    }
+    return "?";
+}
+
+const char* binary_op_str(BinaryOp op) {
+    switch (op) {
+        case BinaryOp::Add: return "+";
+        case BinaryOp::Sub: return "-";
+        case BinaryOp::Mul: return "*";
+        case BinaryOp::Div: return "/";
+        case BinaryOp::Mod: return "%";
+        case BinaryOp::BitAnd: return "&";
+        case BinaryOp::BitOr: return "|";
+        case BinaryOp::BitXor: return "^";
+        case BinaryOp::Shl: return "<<";
+        case BinaryOp::Shr: return ">>";
+        case BinaryOp::Eq: return "==";
+        case BinaryOp::Ne: return "!=";
+        case BinaryOp::Lt: return "<";
+        case BinaryOp::Le: return "<=";
+        case BinaryOp::Gt: return ">";
+        case BinaryOp::Ge: return ">=";
+        case BinaryOp::LogicalAnd: return "&&";
+        case BinaryOp::LogicalOr: return "||";
+        case BinaryOp::Assign: return "=";
+        case BinaryOp::AddAssign: return "+=";
+        case BinaryOp::SubAssign: return "-=";
+        case BinaryOp::MulAssign: return "*=";
+        case BinaryOp::DivAssign: return "/=";
+        case BinaryOp::ModAssign: return "%=";
+        case BinaryOp::BitAndAssign: return "&=";
+        case BinaryOp::BitOrAssign: return "|=";
+        case BinaryOp::BitXorAssign: return "^=";
+        case BinaryOp::ShlAssign: return "<<=";
+        case BinaryOp::ShrAssign: return ">>=";
+        case BinaryOp::Comma: return ",";
+    }
+    return "?";
+}
+
+}  // namespace
+
+void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
+    ASTPrinter printer(os);
+    os << "TranslationUnit\n";
+    printer.depth_ = 1;
+    for (const auto& fn : tu.functions) {
+        printer.print_function(*fn);
+    }
+}
+
+std::string ASTPrinter::to_string(const TranslationUnit& tu) {
+    std::ostringstream ss;
+    print(tu, ss);
+    return ss.str();
+}
+
+void ASTPrinter::indent() {
+    for (int i = 0; i < depth_; ++i) {
+        os_ << "  ";
+    }
+}
+
+void ASTPrinter::print_type(const TypeExpr* t) {
+    if (!t) {
+        os_ << "<null-type>";
+        return;
+    }
+    if (auto* b = dynamic_cast<const BuiltinTypeExpr*>(t)) {
+        switch (b->kind) {
+            case BuiltinTypeExpr::Kind::Void: os_ << "void"; break;
+            case BuiltinTypeExpr::Kind::Bool: os_ << "bool"; break;
+            case BuiltinTypeExpr::Kind::Int: os_ << "int"; break;
+        }
+        return;
+    }
+    if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
+        os_ << n->name;
+        return;
+    }
+    os_ << "<type>";
+}
+
+void ASTPrinter::print_function(const FunctionDecl& fn) {
+    indent();
+    os_ << "FunctionDecl " << (fn.is_extern_c ? "extern \"C\" " : "");
+    print_type(fn.return_type.get());
+    os_ << " " << fn.name << "(";
+    for (size_t i = 0; i < fn.params.size(); ++i) {
+        if (i > 0) os_ << ", ";
+        print_type(fn.params[i].type.get());
+        if (!fn.params[i].name.empty()) {
+            os_ << " " << fn.params[i].name;
+        }
+    }
+    os_ << ")";
+    if (!fn.body) {
+        os_ << " [decl]\n";
+        return;
+    }
+    os_ << "\n";
+    ++depth_;
+    print_stmt(*fn.body);
+    --depth_;
+}
+
+void ASTPrinter::print_stmt(const Stmt& s) {
+    indent();
+    if (auto* b = dynamic_cast<const BlockStmt*>(&s)) {
+        os_ << "BlockStmt\n";
+        ++depth_;
+        for (const auto& st : b->stmts) {
+            print_stmt(*st);
+        }
+        --depth_;
+    } else if (auto* v = dynamic_cast<const VarDeclStmt*>(&s)) {
+        os_ << "VarDeclStmt ";
+        print_type(v->type.get());
+        os_ << "\n";
+        ++depth_;
+        for (const auto& item : v->items) {
+            indent();
+            os_ << "Var " << item.name << "\n";
+            if (item.init) {
+                ++depth_;
+                print_expr(*item.init);
+                --depth_;
+            }
+        }
+        --depth_;
+    } else if (auto* e = dynamic_cast<const ExprStmt*>(&s)) {
+        os_ << "ExprStmt\n";
+        if (e->expr) {
+            ++depth_;
+            print_expr(*e->expr);
+            --depth_;
+        }
+    } else if (auto* i = dynamic_cast<const IfStmt*>(&s)) {
+        os_ << "IfStmt\n";
+        ++depth_;
+        print_expr(*i->cond);
+        print_stmt(*i->then_branch);
+        if (i->else_branch) {
+            print_stmt(*i->else_branch);
+        }
+        --depth_;
+    } else if (auto* w = dynamic_cast<const WhileStmt*>(&s)) {
+        os_ << "WhileStmt\n";
+        ++depth_;
+        print_expr(*w->cond);
+        print_stmt(*w->body);
+        --depth_;
+    } else if (auto* dw = dynamic_cast<const DoWhileStmt*>(&s)) {
+        os_ << "DoWhileStmt\n";
+        ++depth_;
+        print_stmt(*dw->body);
+        print_expr(*dw->cond);
+        --depth_;
+    } else if (auto* f = dynamic_cast<const ForStmt*>(&s)) {
+        os_ << "ForStmt\n";
+        ++depth_;
+        if (f->init) print_stmt(*f->init);
+        if (f->cond) print_expr(*f->cond);
+        if (f->step) print_expr(*f->step);
+        print_stmt(*f->body);
+        --depth_;
+    } else if (dynamic_cast<const BreakStmt*>(&s)) {
+        os_ << "BreakStmt\n";
+    } else if (dynamic_cast<const ContinueStmt*>(&s)) {
+        os_ << "ContinueStmt\n";
+    } else if (auto* r = dynamic_cast<const ReturnStmt*>(&s)) {
+        os_ << "ReturnStmt\n";
+        if (r->value) {
+            ++depth_;
+            print_expr(*r->value);
+            --depth_;
+        }
+    } else {
+        os_ << "<unknown-stmt>\n";
+    }
+}
+
+void ASTPrinter::print_expr(const Expr& e) {
+    indent();
+    if (auto* il = dynamic_cast<const IntLiteralExpr*>(&e)) {
+        os_ << "IntLiteral " << il->value << "\n";
+    } else if (auto* bl = dynamic_cast<const BoolLiteralExpr*>(&e)) {
+        os_ << "BoolLiteral " << (bl->value ? "true" : "false") << "\n";
+    } else if (auto* id = dynamic_cast<const IdentifierExpr*>(&e)) {
+        os_ << "Identifier " << id->name << "\n";
+    } else if (auto* u = dynamic_cast<const UnaryExpr*>(&e)) {
+        os_ << "UnaryExpr " << unary_op_str(u->op) << "\n";
+        ++depth_;
+        print_expr(*u->operand);
+        --depth_;
+    } else if (auto* b = dynamic_cast<const BinaryExpr*>(&e)) {
+        os_ << "BinaryExpr " << binary_op_str(b->op) << "\n";
+        ++depth_;
+        print_expr(*b->lhs);
+        print_expr(*b->rhs);
+        --depth_;
+    } else if (auto* t = dynamic_cast<const TernaryExpr*>(&e)) {
+        os_ << "TernaryExpr\n";
+        ++depth_;
+        print_expr(*t->cond);
+        print_expr(*t->then_expr);
+        print_expr(*t->else_expr);
+        --depth_;
+    } else if (auto* c = dynamic_cast<const CallExpr*>(&e)) {
+        os_ << "CallExpr " << c->callee_name << "\n";
+        ++depth_;
+        for (const auto& arg : c->args) {
+            print_expr(*arg);
+        }
+        --depth_;
+    } else {
+        os_ << "<unknown-expr>\n";
+    }
+}
+
+}  // namespace cppc
