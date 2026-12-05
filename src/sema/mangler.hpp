@@ -24,6 +24,9 @@ public:
     static std::string mangle_global(const std::vector<std::string>& ns_path,
                                      const std::string& name, bool is_extern_c);
 
+    static std::string mangle_vtable(const std::vector<std::string>& ns_path,
+                                     const std::string& struct_name);
+
     static std::string mangle_type(const Type* type);
 };
 
