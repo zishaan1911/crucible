@@ -101,6 +101,7 @@ enum class Opcode {
     GlobalAddr,
     Load,
     Store,
+    Memcpy,
 
     // Integer Arithmetic / Bitwise
     Add,
