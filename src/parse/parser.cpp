@@ -361,6 +361,7 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
     std::string alias_name;
     std::vector<std::string> alias_ns;
     bool alias_global_qual = false;
+    std::vector<TemplateArg> alias_targs;
 
     bool any = false;
     while (!at_end()) {
@@ -406,7 +407,6 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
                 alias_ns.push_back(advance().lexeme);
                 advance();  // '::'
             }
-            std::vector<TemplateArg> alias_targs;
             if (check(TokenKind::Identifier)) {
                 alias_name = advance().lexeme;
                 any = true;
