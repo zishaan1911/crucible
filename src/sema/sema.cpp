@@ -212,6 +212,11 @@ bool Sema::is_lvalue(const Expr* e) const {
     if (auto* c = dynamic_cast<const CallExpr*>(e)) {
         return c->resolved_callee && c->resolved_type && c->resolved_type->is_reference();
     }
+    if (auto* t = dynamic_cast<const TernaryExpr*>(e)) {
+        return is_lvalue(t->then_expr.get()) && is_lvalue(t->else_expr.get()) &&
+               t->then_expr->resolved_type && t->else_expr->resolved_type &&
+               t->then_expr->resolved_type->base_type() == t->else_expr->resolved_type->base_type();
+    }
     return false;
 }
 
@@ -917,8 +922,10 @@ const Type* Sema::analyze_expr(Expr& expr) {
     }
     if (auto* t = dynamic_cast<TernaryExpr*>(&expr)) {
         const Type* ct = analyze_expr(*t->cond);
-        const Type* tt = decay_type(analyze_expr(*t->then_expr));
-        const Type* et = decay_type(analyze_expr(*t->else_expr));
+        const Type* tt_raw = analyze_expr(*t->then_expr);
+        const Type* et_raw = analyze_expr(*t->else_expr);
+        const Type* tt = decay_type(tt_raw);
+        const Type* et = decay_type(et_raw);
         if (ct->is_error() || tt->is_error() || et->is_error()) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
@@ -926,6 +933,13 @@ const Type* Sema::analyze_expr(Expr& expr) {
         if (!ct->is_scalar()) {
             diags_.error(t->cond->span, "ternary condition must be scalar");
             expr.resolved_type = types_.error_type();
+            return expr.resolved_type;
+        }
+        if (is_lvalue(t->then_expr.get()) && is_lvalue(t->else_expr.get()) &&
+            tt_raw->base_type() == et_raw->base_type()) {
+            bool either_const = tt_raw->strip_ref()->is_const() || et_raw->strip_ref()->is_const();
+            expr.resolved_type =
+                either_const ? types_.get_const_type(tt_raw->base_type()) : tt_raw->base_type();
             return expr.resolved_type;
         }
         if (tt == et) {
