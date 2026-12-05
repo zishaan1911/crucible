@@ -1,0 +1,78 @@
+#pragma once
+
+#include <cstdio>
+
+namespace std {
+
+struct EndlTag {
+    int dummy;
+};
+
+EndlTag endl;
+
+struct ostream {
+    int dummy;
+
+    ostream& operator<<(int v) {
+        printf("%d", v);
+        return *this;
+    }
+
+    ostream& operator<<(unsigned int v) {
+        printf("%u", v);
+        return *this;
+    }
+
+    ostream& operator<<(long v) {
+        printf("%ld", v);
+        return *this;
+    }
+
+    ostream& operator<<(unsigned long v) {
+        printf("%lu", v);
+        return *this;
+    }
+
+    ostream& operator<<(long long v) {
+        printf("%lld", v);
+        return *this;
+    }
+
+    ostream& operator<<(unsigned long long v) {
+        printf("%llu", v);
+        return *this;
+    }
+
+    ostream& operator<<(double v) {
+        printf("%g", v);
+        return *this;
+    }
+
+    ostream& operator<<(bool v) {
+        if (v) {
+            printf("true");
+        } else {
+            printf("false");
+        }
+        return *this;
+    }
+
+    ostream& operator<<(char v) {
+        printf("%c", v);
+        return *this;
+    }
+
+    ostream& operator<<(const char* s) {
+        printf("%s", s);
+        return *this;
+    }
+
+    ostream& operator<<(const EndlTag& e) {
+        printf("\n");
+        return *this;
+    }
+};
+
+ostream cout;
+
+}  // namespace std
