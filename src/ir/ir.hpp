@@ -165,6 +165,7 @@ enum class Opcode {
 
     // Calls & Control Flow
     Call,
+    CallIndirect,
     Br,
     CondBr,
     Ret,
@@ -220,6 +221,7 @@ struct IRGlobal {
     bool is_zero_init = true;
     std::vector<uint8_t> init_bytes;
     std::string init_str_label;
+    std::vector<std::string> init_symbols;
 };
 
 struct IRStringLiteral {
