@@ -21,6 +21,9 @@ std::unique_ptr<TypeExpr> ASTCloner::clone_type(const TypeExpr* te, const Templa
     if (auto* rt = dynamic_cast<const ResolvedTypeExpr*>(te)) {
         return std::make_unique<ResolvedTypeExpr>(rt->span, rt->resolved);
     }
+    if (auto* au = dynamic_cast<const AutoTypeExpr*>(te)) {
+        return std::make_unique<AutoTypeExpr>(au->span);
+    }
     if (auto* b = dynamic_cast<const BuiltinTypeExpr*>(te)) {
         return std::make_unique<BuiltinTypeExpr>(b->span, b->kind);
     }
@@ -177,6 +180,31 @@ std::unique_ptr<Expr> ASTCloner::clone_expr(const Expr* e, const TemplateSubst& 
         for (const auto& el : ilist->elements) elems.push_back(clone_expr(el.get(), subst));
         return std::make_unique<InitListExpr>(ilist->span, std::move(elems));
     }
+    if (auto* lam = dynamic_cast<const LambdaExpr*>(e)) {
+        auto out = std::make_unique<LambdaExpr>();
+        out->span = lam->span;
+        out->capture_default = lam->capture_default;
+        out->is_mutable = lam->is_mutable;
+        out->return_type = clone_type(lam->return_type.get(), subst);
+        out->body = clone_block(lam->body.get(), subst);
+        for (const auto& c : lam->captures) {
+            LambdaCapture nc;
+            nc.span = c.span;
+            nc.name = c.name;
+            nc.by_ref = c.by_ref;
+            out->captures.push_back(std::move(nc));
+        }
+        out->params.reserve(lam->params.size());
+        for (const auto& p : lam->params) {
+            ParamDecl np;
+            np.span = p.span;
+            np.type = clone_type(p.type.get(), subst);
+            np.name = p.name;
+            np.default_value = clone_expr(p.default_value.get(), subst);
+            out->params.push_back(std::move(np));
+        }
+        return out;
+    }
     return nullptr;
 }
 
@@ -247,6 +275,11 @@ std::unique_ptr<Stmt> ASTCloner::clone_stmt(const Stmt* s, const TemplateSubst& 
                                          clone_expr(fs->step.get(), subst),
                                          clone_stmt(fs->body.get(), subst));
     }
+    if (auto* rfs = dynamic_cast<const RangeForStmt*>(s)) {
+        return std::make_unique<RangeForStmt>(
+            rfs->span, clone_type(rfs->var_type.get(), subst), rfs->var_name, rfs->var_span,
+            clone_expr(rfs->range_expr.get(), subst), clone_stmt(rfs->body.get(), subst));
+    }
     if (auto* bs = dynamic_cast<const BreakStmt*>(s)) {
         return std::make_unique<BreakStmt>(bs->span);
     }
@@ -263,6 +296,7 @@ std::unique_ptr<Stmt> ASTCloner::clone_stmt(const Stmt* s, const TemplateSubst& 
             SwitchCase sc;
             sc.span = c.span;
             sc.value = c.value;
+            sc.value_expr = clone_expr(c.value_expr.get(), subst);
             sc.stmts.reserve(c.stmts.size());
             for (const auto& st : c.stmts) {
                 sc.stmts.push_back(clone_stmt(st.get(), subst));
