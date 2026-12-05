@@ -17,6 +17,12 @@ private:
     static IRType map_type(const Type* t);
 
     std::string intern_string(const std::string& val);
+    void collect_decls(
+        const std::vector<std::unique_ptr<GlobalVarDecl>>& globals,
+        const std::vector<std::unique_ptr<FunctionDecl>>& functions,
+        const std::vector<std::unique_ptr<NamespaceDecl>>& namespaces, IRModule& mod,
+        std::unordered_map<std::string, const FunctionDecl*>& unique_fns,
+        std::vector<std::string>& order);
     void build_global(const GlobalVarDecl& gv, IRModule& mod);
     bool eval_const_scalar(const Expr* e, const Type* target_type, std::vector<uint8_t>& out_bytes,
                            std::string& out_str_label);
