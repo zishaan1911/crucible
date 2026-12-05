@@ -1,4 +1,5 @@
 #include "ast/ast_printer.hpp"
+#include "sema/type.hpp"
 
 #include <sstream>
 
@@ -137,12 +138,28 @@ void ASTPrinter::print_type(const TypeExpr* t) {
         }
         return;
     }
+    if (auto* rt = dynamic_cast<const ResolvedTypeExpr*>(t)) {
+        os_ << (rt->resolved ? rt->resolved->to_string() : "<resolved>");
+        return;
+    }
     if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
         if (n->is_global_qualified) os_ << "::";
         for (const auto& p : n->ns_parts) {
             os_ << p << "::";
         }
         os_ << n->name;
+        if (!n->template_args.empty()) {
+            os_ << "<";
+            for (size_t i = 0; i < n->template_args.size(); ++i) {
+                if (i > 0) os_ << ", ";
+                if (n->template_args[i].is_type) {
+                    print_type(n->template_args[i].type_arg.get());
+                } else {
+                    os_ << "<expr>";
+                }
+            }
+            os_ << ">";
+        }
         return;
     }
     if (auto* q = dynamic_cast<const QualTypeExpr*>(t)) {
@@ -164,6 +181,7 @@ void ASTPrinter::print_type(const TypeExpr* t) {
         print_type(a->element.get());
         os_ << "[";
         if (a->size.has_value()) os_ << *a->size;
+        else if (!a->size_param.empty()) os_ << a->size_param;
         os_ << "]";
         return;
     }
@@ -172,6 +190,9 @@ void ASTPrinter::print_type(const TypeExpr* t) {
 
 void ASTPrinter::print_struct(const StructDecl& st) {
     indent();
+    if (!st.template_params.empty()) {
+        os_ << "template<...> ";
+    }
     os_ << (st.is_class ? "ClassDecl " : "StructDecl ") << st.name;
     if (st.base_type) {
         os_ << " : ";
@@ -231,6 +252,9 @@ void ASTPrinter::print_namespace(const NamespaceDecl& ns) {
 
 void ASTPrinter::print_function(const FunctionDecl& fn) {
     indent();
+    if (!fn.template_params.empty()) {
+        os_ << "template<...> ";
+    }
     os_ << "FunctionDecl " << (fn.is_extern_c ? "extern \"C\" " : "");
     print_type(fn.return_type.get());
     os_ << " " << fn.name << "(";

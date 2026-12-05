@@ -181,4 +181,29 @@ std::string Mangler::mangle_vtable(const std::vector<std::string>& ns_path,
     return ss.str();
 }
 
+std::string Mangler::mangle_template_function(const std::vector<std::string>& ns_path,
+                                              const std::string& name,
+                                              const std::string& mangled_targs,
+                                              const std::vector<const Type*>& param_types) {
+    std::ostringstream ss;
+    ss << "_Z";
+    if (!ns_path.empty()) {
+        ss << "N";
+        for (const auto& ns : ns_path) {
+            ss << encode_len_name(ns);
+        }
+        ss << encode_operator_or_name(name) << "I" << mangled_targs << "EE";
+    } else {
+        ss << encode_operator_or_name(name) << "I" << mangled_targs << "E";
+    }
+    if (param_types.empty()) {
+        ss << "v";
+    } else {
+        for (const Type* pt : param_types) {
+            ss << mangle_type(pt);
+        }
+    }
+    return ss.str();
+}
+
 }  // namespace cppc

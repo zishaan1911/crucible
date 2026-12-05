@@ -26,8 +26,19 @@ private:
     bool match(TokenKind kind);
     bool expect(TokenKind kind, const std::string& msg);
 
-    size_t save() const { return pos_; }
-    void restore(size_t saved) { pos_ = saved; }
+    struct SaveState {
+        size_t pos = 0;
+        int pending_gt = 0;
+    };
+    SaveState save() const { return SaveState{pos_, pending_gt_}; }
+    void restore(SaveState saved) {
+        pos_ = saved.pos;
+        pending_gt_ = saved.pending_gt;
+    }
+
+    bool check_template_gt() const;
+    bool match_template_gt();
+    bool expect_template_gt(const std::string& msg);
 
     void synchronize_top_level();
     void synchronize_stmt();
@@ -49,9 +60,13 @@ private:
     };
 
     void parse_container_item(DeclContainer target, bool is_extern_c);
-    void parse_func_or_global_into(DeclContainer target, bool is_extern_c);
+    void parse_func_or_global_into(DeclContainer target, bool is_extern_c,
+                                   std::vector<TemplateParam> template_params = {});
     void parse_namespace_into(DeclContainer target);
-    void parse_struct_into(DeclContainer target);
+    void parse_struct_into(DeclContainer target,
+                           std::vector<TemplateParam> template_params = {});
+    std::vector<TemplateParam> parse_template_param_list();
+    std::vector<TemplateArg> parse_template_arg_list();
     std::optional<UsingNamespaceDecl> parse_using_namespace();
     std::optional<TypeAliasDecl> parse_typedef_decl();
     std::optional<TypeAliasDecl> parse_using_alias_decl();
@@ -86,7 +101,9 @@ private:
     std::vector<Token> tokens_;
     DiagnosticEngine& diags_;
     size_t pos_ = 0;
+    int pending_gt_ = 0;
     std::unordered_set<std::string> known_type_names_;
+    std::unordered_set<std::string> template_nontype_params_;
     std::unordered_set<std::string> known_namespaces_;
     std::vector<std::string> namespace_stack_;
 };

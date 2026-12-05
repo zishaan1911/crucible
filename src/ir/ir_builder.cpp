@@ -203,6 +203,7 @@ void IRBuilder::collect_decls(
         build_global(*gv, mod);
     }
     for (const auto& sd : structs) {
+        if (!sd->template_params.empty()) continue;
         if (sd->resolved_type && sd->resolved_type->has_vptr() &&
             !sd->resolved_type->vtable_symbol().empty()) {
             const StructType* st = sd->resolved_type;
@@ -237,6 +238,7 @@ void IRBuilder::collect_decls(
         }
     }
     for (const auto& fn : functions) {
+        if (!fn->template_params.empty()) continue;
         auto it = unique_fns.find(fn->mangled_name);
         if (it == unique_fns.end()) {
             unique_fns.emplace(fn->mangled_name, fn.get());
@@ -260,6 +262,10 @@ IRModule IRBuilder::build(const TranslationUnit& tu) {
     std::unordered_map<std::string, const FunctionDecl*> unique_fns;
     std::vector<std::string> order;
     collect_decls(tu.structs, tu.globals, tu.functions, tu.namespaces, mod, unique_fns, order);
+    std::vector<std::unique_ptr<GlobalVarDecl>> no_globals;
+    std::vector<std::unique_ptr<NamespaceDecl>> no_ns;
+    collect_decls(tu.instantiated_structs, no_globals, tu.instantiated_functions, no_ns, mod,
+                  unique_fns, order);
 
     for (const auto& name : order) {
         mod.functions.emplace_back();
@@ -702,20 +708,15 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
                 if (auto* sub_st = dynamic_cast<const StructType*>(fi.type->unqualified())) {
                     if (mi->resolved_ctor) {
                         lower_ctor_call(mi->resolved_ctor, sub_st, fptr, mi->args);
-                    } else if (!sub_st->ctors().empty()) {
-                        FunctionDecl* chosen = nullptr;
-                        for (FunctionDecl* c : sub_st->ctors()) {
-                            const auto* cft = dynamic_cast<const FunctionType*>(c->resolved_type);
-                            if (cft && cft->params().size() >= mi->args.size()) {
-                                chosen = c;
-                                break;
-                            }
-                        }
-                        if (chosen) {
-                            lower_ctor_call(chosen, sub_st, fptr, mi->args);
-                        }
                     } else if (mi->args.size() == 1) {
                         lower_struct_expr(*mi->args[0], fptr);
+                    } else if (mi->args.empty()) {
+                        if (const FunctionDecl* dc = find_default_ctor(sub_st)) {
+                            std::vector<std::unique_ptr<Expr>> none;
+                            lower_ctor_call(dc, sub_st, fptr, none);
+                        } else {
+                            emit_default_init_struct(sub_st, fptr, true);
+                        }
                     }
                 } else if (!mi->args.empty()) {
                     Operand val = coerce_to(lower_expr(*mi->args[0]),
@@ -725,6 +726,14 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
                     st.type = IRType::Void;
                     st.operands.push_back(fptr);
                     st.operands.push_back(val);
+                    emit(std::move(st));
+                } else if (fi.type->unqualified()->is_scalar()) {
+                    IRType ft = map_type(fi.type);
+                    Instruction st;
+                    st.op = Opcode::Store;
+                    st.type = IRType::Void;
+                    st.operands.push_back(fptr);
+                    st.operands.push_back(zero_const(ft));
                     emit(std::move(st));
                 }
             } else if (auto* sub_st = dynamic_cast<const StructType*>(fi.type->unqualified())) {
@@ -1259,8 +1268,6 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
                     } else if (auto* ilist = dynamic_cast<const InitListExpr*>(item.init.get())) {
                         lower_ctor_call(item.resolved_ctor, st, dst, ilist->elements);
                     } else if (item.init) {
-                        std::vector<std::unique_ptr<Expr>> one;
-                        // Directly lower converting argument via lower_call_args-style call
                         const auto* ft =
                             dynamic_cast<const FunctionType*>(item.resolved_ctor->resolved_type);
                         Instruction call;
@@ -1268,9 +1275,8 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
                         call.type = IRType::Void;
                         call.callee_name = item.resolved_ctor->mangled_name;
                         call.operands.push_back(dst);
-                        Operand av = coerce_to(lower_expr(*item.init), item.init->resolved_type,
-                                               ft->params()[0]);
-                        call.operands.push_back(av);
+                        std::vector<const Expr*> one{item.init.get()};
+                        lower_call_arg_ptrs(ft, item.resolved_ctor, one, call.operands);
                         emit(std::move(call));
                     } else {
                         std::vector<std::unique_ptr<Expr>> none;
@@ -1754,12 +1760,19 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
         const auto* st =
             expr.resolved_type ? dynamic_cast<const StructType*>(expr.resolved_type->unqualified())
                                : nullptr;
-        uint32_t sz = st ? st->size_bytes() : 8;
-        uint32_t al = st ? st->align_bytes() : 8;
+        if (!st) {
+            if (ce->args.empty()) {
+                return zero_const(map_type(expr.resolved_type));
+            }
+            return coerce_to(lower_expr(*ce->args[0]), ce->args[0]->resolved_type,
+                             expr.resolved_type);
+        }
+        uint32_t sz = st->size_bytes();
+        uint32_t al = st->align_bytes();
         uint32_t tmp = create_entry_alloca(IRType::Ptr, sz, al);
         Operand ptr = Operand::vreg(tmp, IRType::Ptr);
         lower_struct_expr(*ce, ptr);
-        if (st && st->effective_destructor()) {
+        if (st->effective_destructor()) {
             temp_dtors_.push_back(DestructibleVar{tmp, st});
         }
         return ptr;

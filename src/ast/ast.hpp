@@ -15,6 +15,7 @@ class StructType;
 struct FieldInfo;
 struct Symbol;
 struct FunctionDecl;
+struct Expr;
 
 // ============================================================
 // Type Expressions (AST representation of written types)
@@ -23,6 +24,27 @@ struct FunctionDecl;
 struct TypeExpr {
     SourceSpan span{};
     virtual ~TypeExpr() = default;
+};
+
+struct TemplateParam {
+    enum class Kind {
+        Type,
+        NonTypeInt,
+    };
+    SourceSpan span{};
+    Kind kind = Kind::Type;
+    std::string name;
+};
+
+struct TemplateArg {
+    bool is_type = true;
+    std::unique_ptr<TypeExpr> type_arg;
+    std::unique_ptr<Expr> expr_arg;
+
+    TemplateArg();
+    ~TemplateArg();
+    TemplateArg(TemplateArg&&) noexcept;
+    TemplateArg& operator=(TemplateArg&&) noexcept;
 };
 
 struct BuiltinTypeExpr : TypeExpr {
@@ -50,12 +72,22 @@ struct NamedTypeExpr : TypeExpr {
     std::vector<std::string> ns_parts;
     bool is_global_qualified = false;
     std::string name;
+    std::vector<TemplateArg> template_args;
 
     NamedTypeExpr(SourceSpan s, std::string n, std::vector<std::string> ns = {},
-                  bool global_qual = false)
-        : ns_parts(std::move(ns)), is_global_qualified(global_qual), name(std::move(n)) {
+                  bool global_qual = false, std::vector<TemplateArg> targs = {})
+        : ns_parts(std::move(ns)),
+          is_global_qualified(global_qual),
+          name(std::move(n)),
+          template_args(std::move(targs)) {
         span = s;
     }
+};
+
+struct ResolvedTypeExpr : TypeExpr {
+    const Type* resolved = nullptr;
+
+    ResolvedTypeExpr(SourceSpan s, const Type* t) : resolved(t) { span = s; }
 };
 
 struct QualTypeExpr : TypeExpr {
@@ -87,9 +119,11 @@ struct ReferenceTypeExpr : TypeExpr {
 struct ArrayTypeExpr : TypeExpr {
     std::unique_ptr<TypeExpr> element;
     std::optional<uint64_t> size;
+    std::string size_param;
 
-    ArrayTypeExpr(SourceSpan s, std::unique_ptr<TypeExpr> elem, std::optional<uint64_t> sz)
-        : element(std::move(elem)), size(sz) {
+    ArrayTypeExpr(SourceSpan s, std::unique_ptr<TypeExpr> elem, std::optional<uint64_t> sz,
+                  std::string sparam = {})
+        : element(std::move(elem)), size(sz), size_param(std::move(sparam)) {
         span = s;
     }
 };
@@ -317,6 +351,7 @@ struct TernaryExpr : Expr {
 struct CallExpr : Expr {
     std::string callee_name;
     std::unique_ptr<Expr> callee;
+    std::vector<TemplateArg> template_args;
     std::vector<std::unique_ptr<Expr>> args;
     FunctionDecl* resolved_callee = nullptr;
     bool is_implicit_this_call = false;
@@ -555,6 +590,7 @@ struct FieldDecl {
 
 struct FunctionDecl {
     SourceSpan span{};
+    std::vector<TemplateParam> template_params;
     std::unique_ptr<TypeExpr> return_type;
     std::string name;
     std::vector<ParamDecl> params;
@@ -581,6 +617,7 @@ struct FunctionDecl {
 
 struct StructDecl {
     SourceSpan span{};
+    std::vector<TemplateParam> template_params;
     bool is_class = false;
     std::string name;
     std::vector<std::string> namespace_path;
@@ -620,6 +657,8 @@ struct TranslationUnit {
     std::vector<std::unique_ptr<GlobalVarDecl>> globals;
     std::vector<std::unique_ptr<FunctionDecl>> functions;
     std::vector<std::unique_ptr<NamespaceDecl>> namespaces;
+    std::vector<std::unique_ptr<StructDecl>> instantiated_structs;
+    std::vector<std::unique_ptr<FunctionDecl>> instantiated_functions;
 };
 
 }  // namespace cppc

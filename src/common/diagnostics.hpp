@@ -32,6 +32,16 @@ public:
     size_t error_count() const { return error_count_; }
     const std::vector<Diagnostic>& diagnostics() const { return diags_; }
 
+    struct DiagCheckpoint {
+        size_t diag_count = 0;
+        size_t err_count = 0;
+    };
+    DiagCheckpoint checkpoint() const { return DiagCheckpoint{diags_.size(), error_count_}; }
+    void restore(DiagCheckpoint cp) {
+        diags_.resize(cp.diag_count);
+        error_count_ = cp.err_count;
+    }
+
     void print_all(std::ostream& os) const;
 
 private:

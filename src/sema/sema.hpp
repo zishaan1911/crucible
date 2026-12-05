@@ -1,13 +1,17 @@
 #pragma once
 
 #include "ast/ast.hpp"
+#include "ast/ast_clone.hpp"
 #include "common/diagnostics.hpp"
 #include "sema/symbol_table.hpp"
 #include "sema/type.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cppc {
@@ -18,6 +22,8 @@ struct NamespaceScope {
     std::unordered_map<std::string, std::unique_ptr<NamespaceScope>> children;
     std::unordered_map<std::string, Symbol*> symbols;
     std::unordered_map<std::string, std::vector<FunctionDecl*>> overloads;
+    std::unordered_map<std::string, StructDecl*> struct_templates;
+    std::unordered_map<std::string, std::vector<FunctionDecl*>> func_templates;
     std::vector<NamespaceScope*> using_namespaces;
 };
 
@@ -49,6 +55,27 @@ private:
     std::vector<FunctionDecl*> collect_overload_candidates(
         const std::vector<std::string>& ns_parts, bool is_global_qualified,
         const std::string& name);
+    std::pair<StructDecl*, NamespaceScope*> lookup_struct_template(
+        const std::vector<std::string>& ns_parts, bool is_global_qualified,
+        const std::string& name);
+    std::vector<std::pair<FunctionDecl*, NamespaceScope*>> collect_func_template_candidates(
+        const std::vector<std::string>& ns_parts, bool is_global_qualified,
+        const std::string& name);
+    std::optional<int64_t> eval_const_int_expr(const Expr* e);
+    const Type* instantiate_struct_template(StructDecl* tmpl, NamespaceScope* owner_ns,
+                                            const std::vector<TemplateArg>& args,
+                                            SourceSpan use_span);
+    FunctionDecl* instantiate_func_template(FunctionDecl* tmpl, NamespaceScope* owner_ns,
+                                            const TemplateSubst& subst,
+                                            const std::string& mangled_targs, SourceSpan use_span);
+    bool deduce_from_type(const TypeExpr* param_te, const Type* arg_type,
+                          const std::unordered_set<std::string>& type_param_names,
+                          const std::unordered_set<std::string>& nontype_param_names,
+                          TemplateSubst& subst);
+    bool deduce_template_args(const FunctionDecl* tmpl,
+                              const std::vector<TemplateArg>& explicit_args,
+                              const std::vector<const Type*>& arg_types, TemplateSubst& out_subst,
+                              std::string& out_mangled_targs, SourceSpan call_span);
     FunctionDecl* resolve_overload(const std::vector<FunctionDecl*>& candidates,
                                    const std::vector<std::unique_ptr<Expr>>& args,
                                    const std::vector<const Type*>& arg_types,
@@ -103,6 +130,15 @@ private:
     std::string current_function_name_;
     int break_depth_ = 0;
     int continue_depth_ = 0;
+
+    TranslationUnit* current_tu_ = nullptr;
+    std::unordered_map<const StructDecl*, NamespaceScope*> struct_tmpl_ns_;
+    std::unordered_map<const FunctionDecl*, NamespaceScope*> func_tmpl_ns_;
+    std::unordered_map<std::string, StructType*> struct_inst_cache_;
+    std::unordered_map<std::string, FunctionDecl*> func_inst_cache_;
+    std::vector<std::pair<StructDecl*, NamespaceScope*>> pending_struct_bodies_;
+    std::vector<std::pair<FunctionDecl*, NamespaceScope*>> pending_func_bodies_;
+    size_t total_instantiations_ = 0;
 };
 
 }  // namespace cppc

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -9,6 +10,7 @@
 namespace cppc {
 
 struct FunctionDecl;
+struct StructDecl;
 
 enum class TypeKind {
     Error,
@@ -261,6 +263,18 @@ public:
     const std::string& vtable_symbol() const { return vtable_symbol_; }
     void set_vtable_symbol(std::string s) { vtable_symbol_ = std::move(s); }
 
+    const StructDecl* template_origin() const { return template_origin_; }
+    const std::vector<const Type*>& template_type_args() const { return template_type_args_; }
+    const std::vector<std::optional<int64_t>>& template_nontype_args() const {
+        return template_nontype_args_;
+    }
+    void set_template_instantiation(const StructDecl* origin, std::vector<const Type*> targs,
+                                    std::vector<std::optional<int64_t>> ntargs) {
+        template_origin_ = origin;
+        template_type_args_ = std::move(targs);
+        template_nontype_args_ = std::move(ntargs);
+    }
+
     const FieldInfo* find_own_field(const std::string& fname) const;
     std::pair<const FieldInfo*, const StructType*> find_field_with_owner(
         const std::string& fname) const;
@@ -285,6 +299,9 @@ private:
     FunctionDecl* dtor_ = nullptr;
     std::vector<FunctionDecl*> vtable_;
     std::string vtable_symbol_;
+    const StructDecl* template_origin_ = nullptr;
+    std::vector<const Type*> template_type_args_;
+    std::vector<std::optional<int64_t>> template_nontype_args_;
 };
 
 class TypeArena {

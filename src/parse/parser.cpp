@@ -1,4 +1,5 @@
 #include "parse/parser.hpp"
+#include "ast/ast_clone.hpp"
 
 #include <optional>
 
@@ -7,27 +8,7 @@ namespace cppc {
 namespace {
 
 std::unique_ptr<TypeExpr> clone_type_expr(const TypeExpr* t) {
-    if (!t) return nullptr;
-    if (auto* b = dynamic_cast<const BuiltinTypeExpr*>(t)) {
-        return std::make_unique<BuiltinTypeExpr>(b->span, b->kind);
-    }
-    if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
-        return std::make_unique<NamedTypeExpr>(n->span, n->name, n->ns_parts,
-                                               n->is_global_qualified);
-    }
-    if (auto* q = dynamic_cast<const QualTypeExpr*>(t)) {
-        return std::make_unique<QualTypeExpr>(q->span, q->is_const, clone_type_expr(q->inner.get()));
-    }
-    if (auto* p = dynamic_cast<const PointerTypeExpr*>(t)) {
-        return std::make_unique<PointerTypeExpr>(p->span, clone_type_expr(p->pointee.get()));
-    }
-    if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(t)) {
-        return std::make_unique<ReferenceTypeExpr>(r->span, clone_type_expr(r->pointee.get()));
-    }
-    if (auto* a = dynamic_cast<const ArrayTypeExpr*>(t)) {
-        return std::make_unique<ArrayTypeExpr>(a->span, clone_type_expr(a->element.get()), a->size);
-    }
-    return nullptr;
+    return ASTCloner::clone_type(t, TemplateSubst{});
 }
 
 int get_binary_precedence(TokenKind k) {
@@ -193,14 +174,21 @@ const Token& Parser::previous() const {
 }
 
 bool Parser::check(TokenKind kind) const {
+    if (pending_gt_ > 0) {
+        return kind == TokenKind::Greater;
+    }
     return peek().kind == kind;
 }
 
 bool Parser::at_end() const {
-    return peek().kind == TokenKind::Eof;
+    return pending_gt_ == 0 && peek().kind == TokenKind::Eof;
 }
 
 const Token& Parser::advance() {
+    if (pending_gt_ > 0) {
+        --pending_gt_;
+        return previous();
+    }
     if (!at_end()) {
         ++pos_;
     }
@@ -208,6 +196,13 @@ const Token& Parser::advance() {
 }
 
 bool Parser::match(TokenKind kind) {
+    if (pending_gt_ > 0) {
+        if (kind == TokenKind::Greater) {
+            --pending_gt_;
+            return true;
+        }
+        return false;
+    }
     if (check(kind)) {
         advance();
         return true;
@@ -216,8 +211,37 @@ bool Parser::match(TokenKind kind) {
 }
 
 bool Parser::expect(TokenKind kind, const std::string& msg) {
-    if (check(kind)) {
+    if (match(kind)) {
+        return true;
+    }
+    diags_.error(peek().span, msg + " (got " + token_kind_name(peek().kind) + ")");
+    return false;
+}
+
+bool Parser::check_template_gt() const {
+    if (pending_gt_ > 0) return true;
+    return peek().kind == TokenKind::Greater || peek().kind == TokenKind::GreaterGreater;
+}
+
+bool Parser::match_template_gt() {
+    if (pending_gt_ > 0) {
+        --pending_gt_;
+        return true;
+    }
+    if (peek().kind == TokenKind::Greater) {
         advance();
+        return true;
+    }
+    if (peek().kind == TokenKind::GreaterGreater) {
+        advance();
+        pending_gt_ = 1;
+        return true;
+    }
+    return false;
+}
+
+bool Parser::expect_template_gt(const std::string& msg) {
+    if (match_template_gt()) {
         return true;
     }
     diags_.error(peek().span, msg + " (got " + token_kind_name(peek().kind) + ")");
@@ -231,7 +255,8 @@ void Parser::synchronize_top_level() {
         }
         if (starts_type() || check(TokenKind::KwExtern) || check(TokenKind::KwTypedef) ||
             check(TokenKind::KwUsing) || check(TokenKind::KwNamespace) ||
-            check(TokenKind::KwStruct) || check(TokenKind::KwClass)) {
+            check(TokenKind::KwStruct) || check(TokenKind::KwClass) ||
+            check(TokenKind::KwTemplate)) {
             return;
         }
         advance();
@@ -264,6 +289,9 @@ void Parser::synchronize_stmt() {
 }
 
 bool Parser::starts_type(size_t offset) const {
+    if (pending_gt_ > 0 && offset == 0) {
+        return false;
+    }
     const Token& tok = peek(offset);
     switch (tok.kind) {
         case TokenKind::KwConst:
@@ -333,6 +361,7 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
     std::string alias_name;
     std::vector<std::string> alias_ns;
     bool alias_global_qual = false;
+    std::vector<TemplateArg> alias_targs;
 
     bool any = false;
     while (!at_end()) {
@@ -381,6 +410,9 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
             if (check(TokenKind::Identifier)) {
                 alias_name = advance().lexeme;
                 any = true;
+                if (check(TokenKind::Less)) {
+                    alias_targs = parse_template_arg_list();
+                }
             }
             break;
         } else {
@@ -404,7 +436,8 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
 
     if (!alias_name.empty()) {
         base = std::make_unique<NamedTypeExpr>(full_span, std::move(alias_name),
-                                               std::move(alias_ns), alias_global_qual);
+                                               std::move(alias_ns), alias_global_qual,
+                                               std::move(alias_targs));
     } else if (seen_void) {
         base = std::make_unique<BuiltinTypeExpr>(full_span, BuiltinTypeExpr::Kind::Void);
     } else if (seen_bool) {
@@ -459,18 +492,23 @@ std::unique_ptr<TypeExpr> Parser::parse_ptr_ref_prefixes(std::unique_ptr<TypeExp
 std::unique_ptr<TypeExpr> Parser::parse_array_suffixes(std::unique_ptr<TypeExpr> elem) {
     while (match(TokenKind::LBracket)) {
         std::optional<uint64_t> sz;
+        std::string sparam;
         if (!check(TokenKind::RBracket)) {
-            if (!check(TokenKind::IntLiteral)) {
+            if (check(TokenKind::IntLiteral)) {
+                sz = advance().int_value;
+            } else if (check(TokenKind::Identifier) &&
+                       template_nontype_params_.count(peek().lexeme) > 0) {
+                sparam = advance().lexeme;
+            } else {
                 diags_.error(peek().span, "expected constant integer array bound");
                 return nullptr;
             }
-            sz = advance().int_value;
         }
         if (!expect(TokenKind::RBracket, "expected ']' after array bound")) {
             return nullptr;
         }
         SourceSpan sp = SourceSpan::merge(elem->span, previous().span);
-        elem = std::make_unique<ArrayTypeExpr>(sp, std::move(elem), sz);
+        elem = std::make_unique<ArrayTypeExpr>(sp, std::move(elem), sz, std::move(sparam));
     }
     return elem;
 }
@@ -603,7 +641,62 @@ void Parser::parse_namespace_into(DeclContainer target) {
     target.namespaces.push_back(std::move(chain[0]));
 }
 
-void Parser::parse_struct_into(DeclContainer target) {
+std::vector<TemplateParam> Parser::parse_template_param_list() {
+    std::vector<TemplateParam> params;
+    if (!expect(TokenKind::KwTemplate, "expected 'template'")) return params;
+    if (!expect(TokenKind::Less, "expected '<' after 'template'")) return params;
+    if (!check_template_gt()) {
+        while (true) {
+            SourceSpan pstart = peek().span;
+            if (match(TokenKind::KwTypename) || match(TokenKind::KwClass)) {
+                if (!check(TokenKind::Identifier)) {
+                    diags_.error(peek().span, "expected template type parameter name");
+                    break;
+                }
+                Token id = advance();
+                params.push_back(TemplateParam{SourceSpan::merge(pstart, id.span),
+                                               TemplateParam::Kind::Type, id.lexeme});
+            } else {
+                auto pt = parse_base_type();
+                if (!pt || !check(TokenKind::Identifier)) {
+                    diags_.error(peek().span, "expected template parameter name");
+                    break;
+                }
+                Token id = advance();
+                params.push_back(TemplateParam{SourceSpan::merge(pstart, id.span),
+                                               TemplateParam::Kind::NonTypeInt, id.lexeme});
+            }
+            if (!match(TokenKind::Comma)) break;
+        }
+    }
+    expect_template_gt("expected '>' after template parameter list");
+    return params;
+}
+
+std::vector<TemplateArg> Parser::parse_template_arg_list() {
+    std::vector<TemplateArg> args;
+    if (!expect(TokenKind::Less, "expected '<' for template argument list")) return args;
+    if (!check_template_gt()) {
+        while (true) {
+            TemplateArg ta;
+            if (starts_type()) {
+                ta.is_type = true;
+                ta.type_arg = parse_type_id();
+                if (!ta.type_arg) break;
+            } else {
+                ta.is_type = false;
+                ta.expr_arg = parse_expr(12);
+                if (!ta.expr_arg) break;
+            }
+            args.push_back(std::move(ta));
+            if (!match(TokenKind::Comma)) break;
+        }
+    }
+    expect_template_gt("expected '>' after template argument list");
+    return args;
+}
+
+void Parser::parse_struct_into(DeclContainer target, std::vector<TemplateParam> template_params) {
     SourceSpan start_span = peek().span;
     bool is_class = match(TokenKind::KwClass);
     if (!is_class) advance();  // 'struct'
@@ -618,6 +711,7 @@ void Parser::parse_struct_into(DeclContainer target) {
     register_alias_name(sname);
 
     auto sd = std::make_unique<StructDecl>();
+    sd->template_params = std::move(template_params);
     sd->is_class = is_class;
     sd->name = sname;
     sd->namespace_path = namespace_stack_;
@@ -918,6 +1012,30 @@ void Parser::parse_container_item(DeclContainer target, bool is_extern_c) {
     if (match(TokenKind::Semicolon)) {
         return;
     }
+    if (!is_extern_c && check(TokenKind::KwTemplate)) {
+        std::vector<std::string> added_types;
+        std::vector<std::string> added_nontypes;
+        auto tparams = parse_template_param_list();
+        for (const auto& tp : tparams) {
+            if (tp.kind == TemplateParam::Kind::Type) {
+                if (known_type_names_.insert(tp.name).second) {
+                    added_types.push_back(tp.name);
+                }
+            } else {
+                if (template_nontype_params_.insert(tp.name).second) {
+                    added_nontypes.push_back(tp.name);
+                }
+            }
+        }
+        if (check(TokenKind::KwStruct) || check(TokenKind::KwClass)) {
+            parse_struct_into(target, std::move(tparams));
+        } else {
+            parse_func_or_global_into(target, false, std::move(tparams));
+        }
+        for (const auto& n : added_types) known_type_names_.erase(n);
+        for (const auto& n : added_nontypes) template_nontype_params_.erase(n);
+        return;
+    }
     if (!is_extern_c && (check(TokenKind::KwStruct) || check(TokenKind::KwClass))) {
         parse_struct_into(target);
         return;
@@ -976,7 +1094,8 @@ void Parser::parse_container_item(DeclContainer target, bool is_extern_c) {
     parse_func_or_global_into(target, is_extern_c);
 }
 
-void Parser::parse_func_or_global_into(DeclContainer target, bool is_extern_c) {
+void Parser::parse_func_or_global_into(DeclContainer target, bool is_extern_c,
+                                       std::vector<TemplateParam> template_params) {
     SourceSpan start_span = peek().span;
     auto base_type = parse_base_type();
     if (!base_type) {
@@ -1010,11 +1129,17 @@ void Parser::parse_func_or_global_into(DeclContainer target, bool is_extern_c) {
     if (check(TokenKind::LParen)) {
         auto fn = parse_function_rest(start_span, std::move(first_type), decl_name, is_extern_c);
         if (fn) {
+            fn->template_params = std::move(template_params);
             fn->namespace_path = namespace_stack_;
             target.functions.push_back(std::move(fn));
         } else {
             synchronize_top_level();
         }
+        return;
+    }
+    if (!template_params.empty()) {
+        diags_.error(peek().span, "variable templates are not supported");
+        synchronize_top_level();
         return;
     }
     if (is_op) {
@@ -1584,11 +1709,11 @@ std::unique_ptr<Expr> Parser::parse_unary_expr() {
 
     // Speculative check for C-style cast: (Type)expr
     if (tok.kind == TokenKind::LParen && starts_type(1)) {
-        size_t saved = save();
-        size_t prev_errs = diags_.error_count();
+        auto saved = save();
+        auto cp = diags_.checkpoint();
         advance();  // '('
         auto target = parse_type_id();
-        if (target && diags_.error_count() == prev_errs && match(TokenKind::RParen) &&
+        if (target && diags_.error_count() == cp.err_count && match(TokenKind::RParen) &&
             can_start_unary_expr(peek().kind)) {
             auto operand = parse_unary_expr();
             if (!operand) return nullptr;
@@ -1597,20 +1722,22 @@ std::unique_ptr<Expr> Parser::parse_unary_expr() {
                                               std::move(operand));
         }
         restore(saved);
+        diags_.restore(cp);
     }
 
     if (match(TokenKind::KwSizeof)) {
         SourceSpan start_span = tok.span;
         if (match(TokenKind::LParen)) {
             if (starts_type()) {
-                size_t saved = save();
-                size_t prev_errs = diags_.error_count();
+                auto saved = save();
+                auto cp = diags_.checkpoint();
                 auto t = parse_type_id();
-                if (t && diags_.error_count() == prev_errs && match(TokenKind::RParen)) {
+                if (t && diags_.error_count() == cp.err_count && match(TokenKind::RParen)) {
                     return std::make_unique<SizeofExpr>(
                         SourceSpan::merge(start_span, previous().span), std::move(t), nullptr);
                 }
                 restore(saved);
+                diags_.restore(cp);
             }
             auto e = parse_expr();
             if (!e) return nullptr;
@@ -1774,6 +1901,36 @@ std::unique_ptr<Expr> Parser::parse_postfix_expr() {
                 expr = std::make_unique<MemberAccessExpr>(sp, std::move(expr), mem.lexeme,
                                                           is_arrow);
             }
+        } else if (check(TokenKind::Less) && dynamic_cast<const IdentifierExpr*>(expr.get())) {
+            auto saved = save();
+            auto cp = diags_.checkpoint();
+            auto targs = parse_template_arg_list();
+            if (diags_.error_count() == cp.err_count && !targs.empty() &&
+                match(TokenKind::LParen)) {
+                std::vector<std::unique_ptr<Expr>> args;
+                if (!check(TokenKind::RParen)) {
+                    while (true) {
+                        auto arg = parse_assignment_expr();
+                        if (!arg) return nullptr;
+                        args.push_back(std::move(arg));
+                        if (!match(TokenKind::Comma)) break;
+                    }
+                }
+                expect(TokenKind::RParen, "expected ')' after function call arguments");
+                std::string callee_name;
+                if (auto* id = dynamic_cast<IdentifierExpr*>(expr.get())) {
+                    callee_name = id->name;
+                }
+                SourceSpan sp = SourceSpan::merge(expr->span, previous().span);
+                auto call = std::make_unique<CallExpr>(sp, std::move(callee_name), std::move(expr),
+                                                       std::move(args));
+                call->template_args = std::move(targs);
+                expr = std::move(call);
+            } else {
+                restore(saved);
+                diags_.restore(cp);
+                break;
+            }
         } else if (match(TokenKind::PlusPlus)) {
             SourceSpan sp = SourceSpan::merge(expr->span, previous().span);
             expr = std::make_unique<UnaryExpr>(sp, UnaryOp::PostInc, std::move(expr));
@@ -1823,7 +1980,7 @@ std::unique_ptr<Expr> Parser::parse_primary_expr() {
         expect(TokenKind::Less, "expected '<' after 'static_cast'");
         auto target = parse_type_id();
         if (!target) return nullptr;
-        expect(TokenKind::Greater, "expected '>' after static_cast target type");
+        expect_template_gt("expected '>' after static_cast target type");
         expect(TokenKind::LParen, "expected '(' for static_cast operand");
         auto op = parse_expr();
         if (!op) return nullptr;
@@ -1835,11 +1992,11 @@ std::unique_ptr<Expr> Parser::parse_primary_expr() {
     if (match(TokenKind::KwThis)) {
         return std::make_unique<ThisExpr>(tok.span);
     }
-    if ((check(TokenKind::Identifier) || check(TokenKind::ColonColon)) && starts_type()) {
-        size_t saved = save();
-        size_t prev_errs = diags_.error_count();
+    if (starts_type()) {
+        auto saved = save();
+        auto cp = diags_.checkpoint();
         auto t = parse_base_type();
-        if (t && diags_.error_count() == prev_errs && match(TokenKind::LParen)) {
+        if (t && diags_.error_count() == cp.err_count && match(TokenKind::LParen)) {
             std::vector<std::unique_ptr<Expr>> args;
             if (!check(TokenKind::RParen)) {
                 while (true) {
@@ -1854,6 +2011,7 @@ std::unique_ptr<Expr> Parser::parse_primary_expr() {
                                                    std::move(t), std::move(args));
         }
         restore(saved);
+        diags_.restore(cp);
     }
     if (check(TokenKind::Identifier) || check(TokenKind::ColonColon)) {
         SourceSpan start_sp = tok.span;
