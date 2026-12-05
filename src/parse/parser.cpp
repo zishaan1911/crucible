@@ -628,6 +628,19 @@ void Parser::parse_struct_into(DeclContainer target) {
         return;
     }
 
+    if (match(TokenKind::Colon)) {
+        AccessSpecifier base_acc = is_class ? AccessSpecifier::Private : AccessSpecifier::Public;
+        if (match(TokenKind::KwPublic)) base_acc = AccessSpecifier::Public;
+        else if (match(TokenKind::KwProtected)) base_acc = AccessSpecifier::Protected;
+        else if (match(TokenKind::KwPrivate)) base_acc = AccessSpecifier::Private;
+        sd->base_access = base_acc;
+        sd->base_type = parse_base_type();
+        if (!sd->base_type) {
+            synchronize_top_level();
+            return;
+        }
+    }
+
     if (!expect(TokenKind::LBrace, "expected '{' after struct/class name")) {
         synchronize_top_level();
         return;
@@ -656,9 +669,11 @@ void Parser::parse_struct_into(DeclContainer target) {
             continue;
         }
 
+        bool is_virtual = match(TokenKind::KwVirtual);
+
         // Destructor: ~Name()
         if (check(TokenKind::Tilde)) {
-            auto dtor = parse_ctor_or_dtor(sname, true, cur_access);
+            auto dtor = parse_ctor_or_dtor(sname, true, cur_access, is_virtual);
             if (dtor) {
                 sd->methods.push_back(std::move(dtor));
             } else {
@@ -670,7 +685,10 @@ void Parser::parse_struct_into(DeclContainer target) {
         // Constructor: Name(...)
         if (check(TokenKind::Identifier) && peek().lexeme == sname &&
             peek(1).kind == TokenKind::LParen) {
-            auto ctor = parse_ctor_or_dtor(sname, false, cur_access);
+            if (is_virtual) {
+                diags_.error(previous().span, "constructors cannot be declared 'virtual'");
+            }
+            auto ctor = parse_ctor_or_dtor(sname, false, cur_access, false);
             if (ctor) {
                 sd->methods.push_back(std::move(ctor));
             } else {
@@ -680,7 +698,7 @@ void Parser::parse_struct_into(DeclContainer target) {
         }
 
         // Field or method
-        SourceSpan mstart = peek().span;
+        SourceSpan mstart = is_virtual ? previous().span : peek().span;
         auto base_t = parse_base_type();
         if (!base_t) {
             synchronize_stmt();
@@ -712,6 +730,7 @@ void Parser::parse_struct_into(DeclContainer target) {
             auto fn = parse_function_rest(mstart, std::move(first_t), mname, false, true);
             if (fn) {
                 fn->is_method = true;
+                fn->is_virtual = is_virtual;
                 fn->access = cur_access;
                 fn->owner_struct_name = sname;
                 fn->namespace_path = namespace_stack_;
@@ -720,6 +739,9 @@ void Parser::parse_struct_into(DeclContainer target) {
                 synchronize_stmt();
             }
             continue;
+        }
+        if (is_virtual) {
+            diags_.error(mstart, "fields cannot be declared 'virtual'");
         }
         if (is_op) {
             diags_.error(peek().span, "expected '(' after operator name");
@@ -771,7 +793,8 @@ void Parser::parse_struct_into(DeclContainer target) {
 }
 
 std::unique_ptr<FunctionDecl> Parser::parse_ctor_or_dtor(const std::string& struct_name,
-                                                           bool is_dtor, AccessSpecifier access) {
+                                                           bool is_dtor, AccessSpecifier access,
+                                                           bool is_virtual) {
     SourceSpan start_span = peek().span;
     if (is_dtor) {
         advance();  // '~'
@@ -820,6 +843,11 @@ std::unique_ptr<FunctionDecl> Parser::parse_ctor_or_dtor(const std::string& stru
         return nullptr;
     }
 
+    bool is_override = false;
+    if (is_dtor && match(TokenKind::KwOverride)) {
+        is_override = true;
+    }
+
     std::vector<MemberInit> member_inits;
     if (!is_dtor && match(TokenKind::Colon)) {
         while (true) {
@@ -866,6 +894,8 @@ std::unique_ptr<FunctionDecl> Parser::parse_ctor_or_dtor(const std::string& stru
     fn->is_method = true;
     fn->is_constructor = !is_dtor;
     fn->is_destructor = is_dtor;
+    fn->is_virtual = is_virtual;
+    fn->is_override = is_override;
     fn->access = access;
     fn->owner_struct_name = struct_name;
     fn->member_inits = std::move(member_inits);
@@ -1102,8 +1132,14 @@ std::unique_ptr<FunctionDecl> Parser::parse_function_rest(
     }
 
     bool is_const_method = false;
-    if (allow_const_qualifier && match(TokenKind::KwConst)) {
-        is_const_method = true;
+    bool is_override = false;
+    if (allow_const_qualifier) {
+        if (match(TokenKind::KwConst)) {
+            is_const_method = true;
+        }
+        if (match(TokenKind::KwOverride)) {
+            is_override = true;
+        }
     }
 
     auto fn = std::make_unique<FunctionDecl>();
@@ -1113,6 +1149,21 @@ std::unique_ptr<FunctionDecl> Parser::parse_function_rest(
     fn->is_extern_c = is_extern_c;
     fn->is_variadic = is_variadic;
     fn->is_const_method = is_const_method;
+    fn->is_override = is_override;
+
+    if (allow_const_qualifier && match(TokenKind::Assign)) {
+        if (!check(TokenKind::IntLiteral) || peek().int_value != 0) {
+            diags_.error(peek().span, "expected '0' in pure-virtual specifier");
+            return nullptr;
+        }
+        advance();
+        if (!expect(TokenKind::Semicolon, "expected ';' after '= 0'")) {
+            return nullptr;
+        }
+        fn->is_pure_virtual = true;
+        fn->span = SourceSpan::merge(start_span, previous().span);
+        return fn;
+    }
 
     if (match(TokenKind::Semicolon)) {
         fn->span = SourceSpan::merge(start_span, previous().span);

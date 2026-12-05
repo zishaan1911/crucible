@@ -6,6 +6,24 @@
 
 namespace cppc {
 
+namespace {
+
+const FunctionDecl* find_default_ctor(const StructType* st) {
+    if (!st) return nullptr;
+    for (FunctionDecl* c : st->ctors()) {
+        const auto* cft = dynamic_cast<const FunctionType*>(c->resolved_type);
+        if (!cft) continue;
+        size_t min_p = cft->params().size();
+        while (min_p > 0 && c->params[min_p - 1].default_value != nullptr) {
+            --min_p;
+        }
+        if (min_p == 0) return c;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
 IRType IRBuilder::map_type(const Type* t) {
     if (!t) return IRType::Void;
     if (t->is_reference()) return IRType::Ptr;
@@ -185,6 +203,29 @@ void IRBuilder::collect_decls(
         build_global(*gv, mod);
     }
     for (const auto& sd : structs) {
+        if (sd->resolved_type && sd->resolved_type->has_vptr() &&
+            !sd->resolved_type->vtable_symbol().empty()) {
+            const StructType* st = sd->resolved_type;
+            bool already = false;
+            for (const auto& g : mod.globals) {
+                if (g.name == st->vtable_symbol()) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                IRGlobal vt;
+                vt.name = st->vtable_symbol();
+                vt.size_bytes =
+                    std::max<uint32_t>(static_cast<uint32_t>(st->vtable().size() * 8), 8);
+                vt.align_bytes = 8;
+                vt.is_zero_init = false;
+                for (FunctionDecl* vf : st->vtable()) {
+                    vt.init_symbols.push_back(vf->is_pure_virtual ? std::string() : vf->mangled_name);
+                }
+                mod.globals.push_back(std::move(vt));
+            }
+        }
         for (const auto& m : sd->methods) {
             auto it = unique_fns.find(m->mangled_name);
             if (it == unique_fns.end()) {
@@ -394,11 +435,12 @@ void IRBuilder::push_dtor_scope() {
 void IRBuilder::emit_dtors_for_scope(const std::vector<DestructibleVar>& scope) {
     for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
         if (current_block_terminated()) break;
-        if (it->type && it->type->destructor()) {
+        FunctionDecl* dtor = it->type ? it->type->effective_destructor() : nullptr;
+        if (dtor) {
             Instruction call;
             call.op = Opcode::Call;
             call.type = IRType::Void;
-            call.callee_name = it->type->destructor()->mangled_name;
+            call.callee_name = dtor->mangled_name;
             call.operands.push_back(Operand::vreg(it->ptr_vreg, IRType::Ptr));
             emit(std::move(call));
         }
@@ -426,6 +468,130 @@ void IRBuilder::flush_temp_dtors() {
     }
 }
 
+void IRBuilder::emit_init_vptr(const StructType* st, Operand obj_ptr) {
+    if (!st || !st->has_vptr() || st->vtable_symbol().empty()) return;
+    uint32_t vt_vreg = cur_fn_->new_vreg();
+    Instruction ga;
+    ga.op = Opcode::GlobalAddr;
+    ga.type = IRType::Ptr;
+    ga.dst_vreg = static_cast<int32_t>(vt_vreg);
+    ga.symbol_name = st->vtable_symbol();
+    emit(std::move(ga));
+    Operand slot_ptr =
+        (st->vptr_offset() == 0)
+            ? obj_ptr
+            : emit_binary(Opcode::PtrAdd, IRType::Ptr, obj_ptr,
+                          Operand::const_int(static_cast<int64_t>(st->vptr_offset()), IRType::I64));
+    Instruction st_i;
+    st_i.op = Opcode::Store;
+    st_i.type = IRType::Void;
+    st_i.operands.push_back(slot_ptr);
+    st_i.operands.push_back(Operand::vreg(vt_vreg, IRType::Ptr));
+    emit(std::move(st_i));
+}
+
+void IRBuilder::emit_default_init_struct(const StructType* st, Operand obj_ptr, bool zero_scalars) {
+    if (!st) return;
+    if (st->base()) {
+        if (const FunctionDecl* base_ctor = find_default_ctor(st->base())) {
+            std::vector<std::unique_ptr<Expr>> none;
+            lower_ctor_call(base_ctor, st->base(), obj_ptr, none);
+        } else {
+            emit_default_init_struct(st->base(), obj_ptr, zero_scalars);
+        }
+    }
+    emit_init_vptr(st, obj_ptr);
+    for (const auto& fi : st->fields()) {
+        Operand fptr =
+            (fi.offset == 0)
+                ? obj_ptr
+                : emit_binary(Opcode::PtrAdd, IRType::Ptr, obj_ptr,
+                              Operand::const_int(static_cast<int64_t>(fi.offset), IRType::I64));
+        if (auto* sub_st = dynamic_cast<const StructType*>(fi.type->unqualified())) {
+            if (const FunctionDecl* sub_ctor = find_default_ctor(sub_st)) {
+                std::vector<std::unique_ptr<Expr>> none;
+                lower_ctor_call(sub_ctor, sub_st, fptr, none);
+            } else {
+                emit_default_init_struct(sub_st, fptr, zero_scalars);
+            }
+        } else if (zero_scalars && fi.type->unqualified()->is_scalar()) {
+            IRType ft = map_type(fi.type);
+            Instruction st_i;
+            st_i.op = Opcode::Store;
+            st_i.type = IRType::Void;
+            st_i.operands.push_back(fptr);
+            st_i.operands.push_back(zero_const(ft));
+            emit(std::move(st_i));
+        }
+    }
+}
+
+void IRBuilder::emit_dtor_epilogue() {
+    if (!cur_fn_is_dtor_ || !cur_struct_ || this_param_vreg_ < 0 ||
+        current_block_terminated()) {
+        return;
+    }
+    Operand this_ptr = Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr);
+    for (auto it = cur_struct_->fields().rbegin(); it != cur_struct_->fields().rend(); ++it) {
+        if (auto* fst = dynamic_cast<const StructType*>(it->type->unqualified())) {
+            if (FunctionDecl* fdtor = fst->effective_destructor()) {
+                Operand fptr =
+                    (it->offset == 0)
+                        ? this_ptr
+                        : emit_binary(Opcode::PtrAdd, IRType::Ptr, this_ptr,
+                                      Operand::const_int(static_cast<int64_t>(it->offset),
+                                                         IRType::I64));
+                Instruction call;
+                call.op = Opcode::Call;
+                call.type = IRType::Void;
+                call.callee_name = fdtor->mangled_name;
+                call.operands.push_back(fptr);
+                emit(std::move(call));
+            }
+        }
+    }
+    if (cur_struct_->base()) {
+        if (FunctionDecl* bdtor = cur_struct_->base()->effective_destructor()) {
+            Instruction call;
+            call.op = Opcode::Call;
+            call.type = IRType::Void;
+            call.callee_name = bdtor->mangled_name;
+            call.operands.push_back(this_ptr);
+            emit(std::move(call));
+        }
+    }
+}
+
+Operand IRBuilder::emit_vtable_lookup(const StructType* st, Operand obj_ptr, int32_t slot) {
+    Operand vptr_addr =
+        (st && st->vptr_offset() != 0)
+            ? emit_binary(Opcode::PtrAdd, IRType::Ptr, obj_ptr,
+                          Operand::const_int(static_cast<int64_t>(st->vptr_offset()), IRType::I64))
+            : obj_ptr;
+    uint32_t vt_vreg = cur_fn_->new_vreg();
+    Instruction ld_vt;
+    ld_vt.op = Opcode::Load;
+    ld_vt.type = IRType::Ptr;
+    ld_vt.dst_vreg = static_cast<int32_t>(vt_vreg);
+    ld_vt.operands.push_back(vptr_addr);
+    emit(std::move(ld_vt));
+    Operand vt_ptr = Operand::vreg(vt_vreg, IRType::Ptr);
+
+    Operand slot_ptr =
+        (slot == 0)
+            ? vt_ptr
+            : emit_binary(Opcode::PtrAdd, IRType::Ptr, vt_ptr,
+                          Operand::const_int(static_cast<int64_t>(slot) * 8, IRType::I64));
+    uint32_t fn_vreg = cur_fn_->new_vreg();
+    Instruction ld_fn;
+    ld_fn.op = Opcode::Load;
+    ld_fn.type = IRType::Ptr;
+    ld_fn.dst_vreg = static_cast<int32_t>(fn_vreg);
+    ld_fn.operands.push_back(slot_ptr);
+    emit(std::move(ld_fn));
+    return Operand::vreg(fn_vreg, IRType::Ptr);
+}
+
 void IRBuilder::build_function(const FunctionDecl& fn_decl) {
     local_allocas_.clear();
     break_stack_.clear();
@@ -438,6 +604,7 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
     const auto* fn_type = dynamic_cast<const FunctionType*>(fn_decl.resolved_type);
     cur_ret_ast_type_ = fn_type->return_type();
     cur_struct_ = fn_decl.owner_struct;
+    cur_fn_is_dtor_ = fn_decl.is_destructor;
 
     bool has_sret = !fn_decl.is_constructor && !fn_decl.is_destructor &&
                     cur_ret_ast_type_->unqualified()->is_struct();
@@ -485,7 +652,7 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
             if (p.resolved_symbol) {
                 local_allocas_[p.resolved_symbol] = copy_ptr;
             }
-            if (pst->destructor()) {
+            if (pst->effective_destructor()) {
                 dtor_scopes_.back().push_back(DestructibleVar{copy_ptr, pst});
             }
         } else {
@@ -502,13 +669,27 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
         }
     }
 
-    // Constructor member initialization
-    if (fn_decl.is_constructor && cur_struct_) {
+    // Constructor base + vptr + member initialization
+    if (fn_decl.is_constructor && cur_struct_ && this_param_vreg_ >= 0) {
         Operand this_ptr = Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr);
+        const MemberInit* base_mi = nullptr;
         std::unordered_map<std::string, const MemberInit*> init_map;
         for (const auto& mi : fn_decl.member_inits) {
-            init_map[mi.field_name] = &mi;
+            if (mi.is_base_init) base_mi = &mi;
+            else init_map[mi.field_name] = &mi;
         }
+        if (cur_struct_->base()) {
+            if (base_mi && base_mi->resolved_ctor) {
+                lower_ctor_call(base_mi->resolved_ctor, cur_struct_->base(), this_ptr,
+                                base_mi->args);
+            } else if (const FunctionDecl* bctor = find_default_ctor(cur_struct_->base())) {
+                std::vector<std::unique_ptr<Expr>> none;
+                lower_ctor_call(bctor, cur_struct_->base(), this_ptr, none);
+            } else {
+                emit_default_init_struct(cur_struct_->base(), this_ptr, false);
+            }
+        }
+        emit_init_vptr(cur_struct_, this_ptr);
         for (const auto& fi : cur_struct_->fields()) {
             Operand fptr =
                 (fi.offset == 0)
@@ -519,8 +700,9 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
             if (mit != init_map.end()) {
                 const MemberInit* mi = mit->second;
                 if (auto* sub_st = dynamic_cast<const StructType*>(fi.type->unqualified())) {
-                    if (!sub_st->ctors().empty()) {
-                        // Resolve matching ctor
+                    if (mi->resolved_ctor) {
+                        lower_ctor_call(mi->resolved_ctor, sub_st, fptr, mi->args);
+                    } else if (!sub_st->ctors().empty()) {
                         FunctionDecl* chosen = nullptr;
                         for (FunctionDecl* c : sub_st->ctors()) {
                             const auto* cft = dynamic_cast<const FunctionType*>(c->resolved_type);
@@ -546,17 +728,20 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
                     emit(std::move(st));
                 }
             } else if (auto* sub_st = dynamic_cast<const StructType*>(fi.type->unqualified())) {
-                for (FunctionDecl* c : sub_st->ctors()) {
-                    const auto* cft = dynamic_cast<const FunctionType*>(c->resolved_type);
-                    if (cft && cft->params().empty()) {
-                        std::vector<std::unique_ptr<Expr>> none;
-                        lower_ctor_call(c, sub_st, fptr, none);
-                        break;
-                    }
+                if (const FunctionDecl* sub_ctor = find_default_ctor(sub_st)) {
+                    std::vector<std::unique_ptr<Expr>> none;
+                    lower_ctor_call(sub_ctor, sub_st, fptr, none);
+                } else {
+                    emit_default_init_struct(sub_st, fptr, false);
                 }
             }
         }
         flush_temp_dtors();
+    }
+
+    if (fn_decl.is_destructor && cur_struct_ && this_param_vreg_ >= 0) {
+        Operand this_ptr = Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr);
+        emit_init_vptr(cur_struct_, this_ptr);
     }
 
     if (fn_decl.body) {
@@ -564,6 +749,7 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
     }
 
     pop_dtor_scope(true);
+    emit_dtor_epilogue();
 
     if (!current_block_terminated()) {
         if (cur_fn_->return_type == IRType::Void) {
@@ -613,7 +799,7 @@ void IRBuilder::lower_call_arg_ptrs(const FunctionType* fn_type, const FunctionD
                     uint32_t tmp = create_entry_alloca(IRType::Ptr, st->size_bytes(), st->align_bytes());
                     lower_struct_expr(*args[i], Operand::vreg(tmp, IRType::Ptr));
                     addr = Operand::vreg(tmp, IRType::Ptr);
-                    if (st->destructor()) temp_dtors_.push_back(DestructibleVar{tmp, st});
+                    if (st->effective_destructor()) temp_dtors_.push_back(DestructibleVar{tmp, st});
                 } else {
                     IRType elem_ir = map_type(elem_t);
                     uint32_t tmp =
@@ -635,7 +821,7 @@ void IRBuilder::lower_call_arg_ptrs(const FunctionType* fn_type, const FunctionD
             uint32_t tmp = create_entry_alloca(IRType::Ptr, st->size_bytes(), st->align_bytes());
             lower_struct_expr(*args[i], Operand::vreg(tmp, IRType::Ptr));
             out_operands.push_back(Operand::vreg(tmp, IRType::Ptr));
-            if (st->destructor()) {
+            if (st->effective_destructor()) {
                 temp_dtors_.push_back(DestructibleVar{tmp, st});
             }
         } else {
@@ -714,18 +900,31 @@ Operand IRBuilder::lower_call_raw(const CallExpr& c) {
         c.resolved_callee ? dynamic_cast<const FunctionType*>(c.resolved_callee->resolved_type)
                           : nullptr;
     IRType ret_t = map_type(c.resolved_type);
+    bool is_virt = c.resolved_callee && c.resolved_callee->is_virtual &&
+                   c.resolved_callee->vtable_index >= 0 && !c.is_nonvirtual_call &&
+                   (c.is_functor_call || c.is_implicit_this_call);
     Instruction call;
-    call.op = Opcode::Call;
     call.type = ret_t;
-    call.callee_name = c.resolved_callee ? c.resolved_callee->mangled_name : c.callee_name;
     call.is_variadic = fn_type && fn_type->is_variadic();
+    Operand obj_ptr = Operand::none();
     if (c.is_functor_call) {
-        Operand obj_ptr = lower_lvalue_addr(*c.callee);
+        obj_ptr = lower_lvalue_addr(*c.callee);
         if (obj_ptr.is_none()) obj_ptr = lower_expr(*c.callee);
-        call.operands.push_back(obj_ptr);
     } else if (c.is_implicit_this_call && this_param_vreg_ >= 0) {
+        obj_ptr = Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr);
+    }
+    if (is_virt && !obj_ptr.is_none()) {
+        call.op = Opcode::CallIndirect;
+        const StructType* vowner =
+            c.resolved_callee->owner_struct ? c.resolved_callee->owner_struct : cur_struct_;
         call.operands.push_back(
-            Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr));
+            emit_vtable_lookup(vowner, obj_ptr, c.resolved_callee->vtable_index));
+    } else {
+        call.op = Opcode::Call;
+        call.callee_name = c.resolved_callee ? c.resolved_callee->mangled_name : c.callee_name;
+    }
+    if (!obj_ptr.is_none()) {
+        call.operands.push_back(obj_ptr);
     }
     lower_call_args(fn_type, c.resolved_callee, c.args, call.operands);
     if (ret_t != IRType::Void) {
@@ -745,10 +944,18 @@ Operand IRBuilder::lower_method_call_raw(const MethodCallExpr& mc) {
     IRType ret_t = map_type(mc.resolved_type);
     Operand obj_ptr = mc.is_arrow ? lower_expr(*mc.object) : lower_lvalue_addr(*mc.object);
     if (obj_ptr.is_none()) obj_ptr = lower_expr(*mc.object);
+    bool is_virt = mc.resolved_method && mc.resolved_method->is_virtual &&
+                   mc.resolved_method->vtable_index >= 0 && !mc.is_nonvirtual_call;
     Instruction call;
-    call.op = Opcode::Call;
     call.type = ret_t;
-    call.callee_name = mc.resolved_method ? mc.resolved_method->mangled_name : mc.method_name;
+    if (is_virt) {
+        call.op = Opcode::CallIndirect;
+        call.operands.push_back(emit_vtable_lookup(mc.resolved_method->owner_struct, obj_ptr,
+                                                   mc.resolved_method->vtable_index));
+    } else {
+        call.op = Opcode::Call;
+        call.callee_name = mc.resolved_method ? mc.resolved_method->mangled_name : mc.method_name;
+    }
     call.operands.push_back(obj_ptr);
     lower_call_args(fn_type, mc.resolved_method, mc.args, call.operands);
     if (ret_t != IRType::Void) {
@@ -767,16 +974,25 @@ Operand IRBuilder::lower_op_call_raw(const FunctionDecl* op_fn, bool is_member, 
         op_fn ? dynamic_cast<const FunctionType*>(op_fn->resolved_type) : nullptr;
     const Type* ret_ast = fn_type ? fn_type->return_type() : nullptr;
     IRType ret_t = map_type(ret_ast);
+    bool is_virt = is_member && op_fn && op_fn->is_virtual && op_fn->vtable_index >= 0;
     Instruction call;
-    call.op = Opcode::Call;
     call.type = ret_t;
-    call.callee_name = op_fn ? op_fn->mangled_name : "";
     if (is_member) {
         Operand obj_ptr = lower_lvalue_addr(*lhs);
         if (obj_ptr.is_none()) obj_ptr = lower_expr(*lhs);
+        if (is_virt) {
+            call.op = Opcode::CallIndirect;
+            call.operands.push_back(
+                emit_vtable_lookup(op_fn->owner_struct, obj_ptr, op_fn->vtable_index));
+        } else {
+            call.op = Opcode::Call;
+            call.callee_name = op_fn ? op_fn->mangled_name : "";
+        }
         call.operands.push_back(obj_ptr);
         lower_call_arg_ptrs(fn_type, op_fn, {rhs}, call.operands);
     } else {
+        call.op = Opcode::Call;
+        call.callee_name = op_fn ? op_fn->mangled_name : "";
         lower_call_arg_ptrs(fn_type, op_fn, {lhs, rhs}, call.operands);
     }
     if (ret_t != IRType::Void) {
@@ -799,24 +1015,7 @@ void IRBuilder::lower_struct_expr(const Expr& expr, Operand dst_ptr) {
         if (ce->resolved_ctor) {
             lower_ctor_call(ce->resolved_ctor, st, dst_ptr, ce->args);
         } else if (st) {
-            // Zero-initialize trivial temporary StructType()
-            for (const auto& fi : st->fields()) {
-                if (fi.type->unqualified()->is_scalar()) {
-                    IRType ft = map_type(fi.type);
-                    Operand fptr =
-                        (fi.offset == 0)
-                            ? dst_ptr
-                            : emit_binary(Opcode::PtrAdd, IRType::Ptr, dst_ptr,
-                                          Operand::const_int(static_cast<int64_t>(fi.offset),
-                                                             IRType::I64));
-                    Instruction st_i;
-                    st_i.op = Opcode::Store;
-                    st_i.type = IRType::Void;
-                    st_i.operands.push_back(fptr);
-                    st_i.operands.push_back(zero_const(ft));
-                    emit(std::move(st_i));
-                }
-            }
+            emit_default_init_struct(st, dst_ptr, true);
         }
         return;
     }
@@ -825,18 +1024,31 @@ void IRBuilder::lower_struct_expr(const Expr& expr, Operand dst_ptr) {
         const auto* fn_type =
             c->resolved_callee ? dynamic_cast<const FunctionType*>(c->resolved_callee->resolved_type)
                                : nullptr;
-        Instruction call;
-        call.op = Opcode::Call;
-        call.type = IRType::Void;
-        call.callee_name = c->resolved_callee ? c->resolved_callee->mangled_name : c->callee_name;
-        call.operands.push_back(dst_ptr);  // sret
+        bool is_virt = c->resolved_callee && c->resolved_callee->is_virtual &&
+                       c->resolved_callee->vtable_index >= 0 && !c->is_nonvirtual_call &&
+                       (c->is_functor_call || c->is_implicit_this_call);
+        Operand obj_ptr = Operand::none();
         if (c->is_functor_call) {
-            Operand obj_ptr = lower_lvalue_addr(*c->callee);
+            obj_ptr = lower_lvalue_addr(*c->callee);
             if (obj_ptr.is_none()) obj_ptr = lower_expr(*c->callee);
-            call.operands.push_back(obj_ptr);  // this
         } else if (c->is_implicit_this_call && this_param_vreg_ >= 0) {
+            obj_ptr = Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr);
+        }
+        Instruction call;
+        call.type = IRType::Void;
+        if (is_virt && !obj_ptr.is_none()) {
+            call.op = Opcode::CallIndirect;
+            const StructType* vowner =
+                c->resolved_callee->owner_struct ? c->resolved_callee->owner_struct : cur_struct_;
             call.operands.push_back(
-                Operand::vreg(static_cast<uint32_t>(this_param_vreg_), IRType::Ptr));
+                emit_vtable_lookup(vowner, obj_ptr, c->resolved_callee->vtable_index));
+        } else {
+            call.op = Opcode::Call;
+            call.callee_name = c->resolved_callee ? c->resolved_callee->mangled_name : c->callee_name;
+        }
+        call.operands.push_back(dst_ptr);  // sret
+        if (!obj_ptr.is_none()) {
+            call.operands.push_back(obj_ptr);  // this
         }
         lower_call_args(fn_type, c->resolved_callee, c->args, call.operands);
         emit(std::move(call));
@@ -847,17 +1059,29 @@ void IRBuilder::lower_struct_expr(const Expr& expr, Operand dst_ptr) {
         if (b->resolved_operator) {
             const auto* fn_type =
                 dynamic_cast<const FunctionType*>(b->resolved_operator->resolved_type);
+            bool is_virt = b->is_member_operator && b->resolved_operator->is_virtual &&
+                           b->resolved_operator->vtable_index >= 0;
             Instruction call;
-            call.op = Opcode::Call;
             call.type = IRType::Void;
-            call.callee_name = b->resolved_operator->mangled_name;
-            call.operands.push_back(dst_ptr);  // sret
             if (b->is_member_operator) {
                 Operand obj_ptr = lower_lvalue_addr(*b->lhs);
                 if (obj_ptr.is_none()) obj_ptr = lower_expr(*b->lhs);
+                if (is_virt) {
+                    call.op = Opcode::CallIndirect;
+                    call.operands.push_back(emit_vtable_lookup(
+                        b->resolved_operator->owner_struct, obj_ptr,
+                        b->resolved_operator->vtable_index));
+                } else {
+                    call.op = Opcode::Call;
+                    call.callee_name = b->resolved_operator->mangled_name;
+                }
+                call.operands.push_back(dst_ptr);  // sret
                 call.operands.push_back(obj_ptr);  // this
                 lower_call_arg_ptrs(fn_type, b->resolved_operator, {b->rhs.get()}, call.operands);
             } else {
+                call.op = Opcode::Call;
+                call.callee_name = b->resolved_operator->mangled_name;
+                call.operands.push_back(dst_ptr);  // sret
                 lower_call_arg_ptrs(fn_type, b->resolved_operator, {b->lhs.get(), b->rhs.get()},
                                     call.operands);
             }
@@ -870,13 +1094,22 @@ void IRBuilder::lower_struct_expr(const Expr& expr, Operand dst_ptr) {
         if (sub->resolved_operator) {
             const auto* fn_type =
                 dynamic_cast<const FunctionType*>(sub->resolved_operator->resolved_type);
-            Instruction call;
-            call.op = Opcode::Call;
-            call.type = IRType::Void;
-            call.callee_name = sub->resolved_operator->mangled_name;
-            call.operands.push_back(dst_ptr);  // sret
             Operand obj_ptr = lower_lvalue_addr(*sub->base);
             if (obj_ptr.is_none()) obj_ptr = lower_expr(*sub->base);
+            bool is_virt = sub->is_member_operator && sub->resolved_operator->is_virtual &&
+                           sub->resolved_operator->vtable_index >= 0;
+            Instruction call;
+            call.type = IRType::Void;
+            if (is_virt) {
+                call.op = Opcode::CallIndirect;
+                call.operands.push_back(emit_vtable_lookup(
+                    sub->resolved_operator->owner_struct, obj_ptr,
+                    sub->resolved_operator->vtable_index));
+            } else {
+                call.op = Opcode::Call;
+                call.callee_name = sub->resolved_operator->mangled_name;
+            }
+            call.operands.push_back(dst_ptr);  // sret
             call.operands.push_back(obj_ptr);  // this
             lower_call_arg_ptrs(fn_type, sub->resolved_operator, {sub->index.get()}, call.operands);
             emit(std::move(call));
@@ -891,10 +1124,18 @@ void IRBuilder::lower_struct_expr(const Expr& expr, Operand dst_ptr) {
         Operand obj_ptr =
             mc->is_arrow ? lower_expr(*mc->object) : lower_lvalue_addr(*mc->object);
         if (obj_ptr.is_none()) obj_ptr = lower_expr(*mc->object);
+        bool is_virt = mc->resolved_method && mc->resolved_method->is_virtual &&
+                       mc->resolved_method->vtable_index >= 0 && !mc->is_nonvirtual_call;
         Instruction call;
-        call.op = Opcode::Call;
         call.type = IRType::Void;
-        call.callee_name = mc->resolved_method ? mc->resolved_method->mangled_name : mc->method_name;
+        if (is_virt) {
+            call.op = Opcode::CallIndirect;
+            call.operands.push_back(emit_vtable_lookup(mc->resolved_method->owner_struct, obj_ptr,
+                                                       mc->resolved_method->vtable_index));
+        } else {
+            call.op = Opcode::Call;
+            call.callee_name = mc->resolved_method ? mc->resolved_method->mangled_name : mc->method_name;
+        }
         call.operands.push_back(dst_ptr);  // sret
         call.operands.push_back(obj_ptr);  // this
         lower_call_args(fn_type, mc->resolved_method, mc->args, call.operands);
@@ -1037,7 +1278,9 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
                     }
                 } else if (item.is_direct_init && item.ctor_args.size() == 1) {
                     lower_struct_expr(*item.ctor_args[0], dst);
+                    if (st->has_vptr()) emit_init_vptr(st, dst);
                 } else if (auto* ilist = dynamic_cast<const InitListExpr*>(item.init.get())) {
+                    if (st->has_vptr()) emit_init_vptr(st, dst);
                     // Aggregate initialization of fields
                     for (size_t k = 0; k < st->fields().size(); ++k) {
                         const auto& fi = st->fields()[k];
@@ -1068,9 +1311,12 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
                     }
                 } else if (item.init) {
                     lower_struct_expr(*item.init, dst);
+                    if (st->has_vptr()) emit_init_vptr(st, dst);
+                } else {
+                    emit_default_init_struct(st, dst, false);
                 }
 
-                if (st->destructor() && !dtor_scopes_.empty()) {
+                if (st->effective_destructor() && !dtor_scopes_.empty()) {
                     dtor_scopes_.back().push_back(DestructibleVar{obj_ptr, st});
                 }
                 flush_temp_dtors();
@@ -1294,6 +1540,7 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
                               Operand::vreg(static_cast<uint32_t>(sret_param_vreg_), IRType::Ptr));
             flush_temp_dtors();
             emit_dtors_down_to(0);
+            emit_dtor_epilogue();
             Instruction ret;
             ret.op = Opcode::Ret;
             ret.type = IRType::Void;
@@ -1311,6 +1558,7 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
         }
         flush_temp_dtors();
         emit_dtors_down_to(0);
+        emit_dtor_epilogue();
         Instruction ret;
         ret.op = Opcode::Ret;
         ret.type = IRType::Void;
@@ -1423,6 +1671,11 @@ Operand IRBuilder::lower_lvalue_addr(const Expr& expr) {
             return lower_method_call_raw(*mc);
         }
     }
+    if (auto* cs = dynamic_cast<const CastExpr*>(&expr)) {
+        if (cs->resolved_type && cs->resolved_type->is_reference()) {
+            return lower_lvalue_addr(*cs->operand);
+        }
+    }
     if (auto* t = dynamic_cast<const TernaryExpr*>(&expr)) {
         uint32_t tmp_ptr = create_entry_alloca(IRType::Ptr, 8, 8);
         Operand cond = to_bool(lower_expr(*t->cond));
@@ -1506,7 +1759,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
         uint32_t tmp = create_entry_alloca(IRType::Ptr, sz, al);
         Operand ptr = Operand::vreg(tmp, IRType::Ptr);
         lower_struct_expr(*ce, ptr);
-        if (st && st->destructor()) {
+        if (st && st->effective_destructor()) {
             temp_dtors_.push_back(DestructibleVar{tmp, st});
         }
         return ptr;
@@ -1523,7 +1776,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
                                   ? ne->array_size->resolved_type->strip_ref()->is_signed()
                                   : true;
             Operand cnt = coerce_ir(lower_expr(*ne->array_size), cnt_signed, IRType::I64);
-            bool needs_cookie = (st && st->destructor() != nullptr);
+            bool needs_cookie = (st && st->effective_destructor() != nullptr);
             Operand total = emit_binary(Opcode::Mul, IRType::I64, cnt,
                                         Operand::const_int(static_cast<int64_t>(elem_sz),
                                                            IRType::I64));
@@ -1551,7 +1804,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
                 data_ptr = emit_binary(Opcode::PtrAdd, IRType::Ptr, raw_ptr,
                                        Operand::const_int(8, IRType::I64));
             }
-            if (ne->resolved_ctor) {
+            if (st && (ne->resolved_ctor || st->has_vptr() || st->base())) {
                 uint32_t i_alloca = create_entry_alloca(IRType::I64, 8, 8);
                 Instruction st_zero;
                 st_zero.op = Opcode::Store;
@@ -1590,8 +1843,12 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
                                           Operand::const_int(static_cast<int64_t>(elem_sz),
                                                              IRType::I64));
                 Operand elem_ptr = emit_binary(Opcode::PtrAdd, IRType::Ptr, data_ptr, off);
-                std::vector<std::unique_ptr<Expr>> no_args;
-                lower_ctor_call(ne->resolved_ctor, st, elem_ptr, no_args);
+                if (ne->resolved_ctor) {
+                    std::vector<std::unique_ptr<Expr>> no_args;
+                    lower_ctor_call(ne->resolved_ctor, st, elem_ptr, no_args);
+                } else {
+                    emit_default_init_struct(st, elem_ptr, false);
+                }
                 flush_temp_dtors();
                 Operand next_i = emit_binary(Opcode::Add, IRType::I64, cur_i,
                                              Operand::const_int(1, IRType::I64));
@@ -1622,24 +1879,8 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
         if (st) {
             if (ne->resolved_ctor) {
                 lower_ctor_call(ne->resolved_ctor, st, ptr, ne->args);
-            } else if (ne->has_parens) {
-                for (const auto& fi : st->fields()) {
-                    if (fi.type->unqualified()->is_scalar()) {
-                        IRType ft = map_type(fi.type);
-                        Operand fptr =
-                            (fi.offset == 0)
-                                ? ptr
-                                : emit_binary(Opcode::PtrAdd, IRType::Ptr, ptr,
-                                              Operand::const_int(static_cast<int64_t>(fi.offset),
-                                                                 IRType::I64));
-                        Instruction st_i;
-                        st_i.op = Opcode::Store;
-                        st_i.type = IRType::Void;
-                        st_i.operands.push_back(fptr);
-                        st_i.operands.push_back(zero_const(ft));
-                        emit(std::move(st_i));
-                    }
-                }
+            } else {
+                emit_default_init_struct(st, ptr, ne->has_parens);
             }
         } else {
             if (ne->args.size() == 1) {
@@ -1752,12 +1993,26 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
             emit(std::move(fcall));
         } else {
             if (!de->is_array && de->resolved_dtor) {
-                Instruction dcall;
-                dcall.op = Opcode::Call;
-                dcall.type = IRType::Void;
-                dcall.callee_name = de->resolved_dtor->mangled_name;
-                dcall.operands.push_back(ptr);
-                emit(std::move(dcall));
+                if (de->resolved_dtor->is_virtual && de->resolved_dtor->vtable_index >= 0) {
+                    const auto* st =
+                        de->elem_type ? dynamic_cast<const StructType*>(de->elem_type->unqualified())
+                                      : nullptr;
+                    Operand fn_ptr =
+                        emit_vtable_lookup(st, ptr, de->resolved_dtor->vtable_index);
+                    Instruction dcall;
+                    dcall.op = Opcode::CallIndirect;
+                    dcall.type = IRType::Void;
+                    dcall.operands.push_back(fn_ptr);
+                    dcall.operands.push_back(ptr);
+                    emit(std::move(dcall));
+                } else {
+                    Instruction dcall;
+                    dcall.op = Opcode::Call;
+                    dcall.type = IRType::Void;
+                    dcall.callee_name = de->resolved_dtor->mangled_name;
+                    dcall.operands.push_back(ptr);
+                    emit(std::move(dcall));
+                }
             }
             Instruction fcall;
             fcall.op = Opcode::Call;
@@ -1818,7 +2073,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
                     create_entry_alloca(IRType::Ptr, st->size_bytes(), st->align_bytes());
                 Operand tmp_ptr = Operand::vreg(tmp, IRType::Ptr);
                 lower_struct_expr(*sub, tmp_ptr);
-                if (st->destructor()) temp_dtors_.push_back(DestructibleVar{tmp, st});
+                if (st->effective_destructor()) temp_dtors_.push_back(DestructibleVar{tmp, st});
                 return tmp_ptr;
             }
             return load_if_scalar_ref(
@@ -1843,6 +2098,9 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
         return Operand::vreg(dst, vt);
     }
     if (auto* cs = dynamic_cast<const CastExpr*>(&expr)) {
+        if (expr.resolved_type && expr.resolved_type->is_reference()) {
+            return lower_lvalue_addr(*cs->operand);
+        }
         Operand op = lower_expr(*cs->operand);
         if (expr.resolved_type && expr.resolved_type->is_void()) {
             return Operand::none();
@@ -1939,7 +2197,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
                     create_entry_alloca(IRType::Ptr, st->size_bytes(), st->align_bytes());
                 Operand tmp_ptr = Operand::vreg(tmp, IRType::Ptr);
                 lower_struct_expr(*b, tmp_ptr);
-                if (st->destructor()) temp_dtors_.push_back(DestructibleVar{tmp, st});
+                if (st->effective_destructor()) temp_dtors_.push_back(DestructibleVar{tmp, st});
                 return tmp_ptr;
             }
             return load_if_scalar_ref(
@@ -2255,7 +2513,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
             uint32_t tmp = create_entry_alloca(IRType::Ptr, st->size_bytes(), st->align_bytes());
             Operand tmp_ptr = Operand::vreg(tmp, IRType::Ptr);
             lower_struct_expr(*c, tmp_ptr);
-            if (st->destructor()) {
+            if (st->effective_destructor()) {
                 temp_dtors_.push_back(DestructibleVar{tmp, st});
             }
             return tmp_ptr;
@@ -2269,7 +2527,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
             uint32_t tmp = create_entry_alloca(IRType::Ptr, st->size_bytes(), st->align_bytes());
             Operand tmp_ptr = Operand::vreg(tmp, IRType::Ptr);
             lower_struct_expr(*mc, tmp_ptr);
-            if (st->destructor()) {
+            if (st->effective_destructor()) {
                 temp_dtors_.push_back(DestructibleVar{tmp, st});
             }
             return tmp_ptr;

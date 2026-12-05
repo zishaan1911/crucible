@@ -101,7 +101,11 @@ void X64Emitter::emit_module(const IRModule& mod, std::ostream& os) {
             os << ".globl " << g.name << "\n";
             os << ".balign " << g.align_bytes << "\n";
             os << g.name << ":\n";
-            if (!g.init_str_label.empty()) {
+            if (!g.init_symbols.empty()) {
+                for (const auto& sym : g.init_symbols) {
+                    os << "  .quad " << (sym.empty() ? "0" : sym) << "\n";
+                }
+            } else if (!g.init_str_label.empty()) {
                 os << "  .quad " << g.init_str_label << "\n";
             } else if (!g.init_bytes.empty()) {
                 os << "  .byte ";
@@ -189,6 +193,10 @@ X64Emitter::FrameLayout X64Emitter::compute_frame_layout(const IRFunction& fn) c
                     static_cast<int32_t>(cursor);
             } else if (inst.op == Opcode::Call) {
                 max_call_args = std::max(max_call_args, inst.operands.size());
+            } else if (inst.op == Opcode::CallIndirect) {
+                if (inst.operands.size() > 1) {
+                    max_call_args = std::max(max_call_args, inst.operands.size() - 1);
+                }
             }
         }
     }
@@ -759,6 +767,43 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                 }
             }
             os_ << "  call " << inst.callee_name << "\n";
+            if (inst.dst_vreg >= 0 && inst.type != IRType::Void) {
+                if (inst.type == IRType::F64) {
+                    store_xmm_to_vreg(static_cast<uint32_t>(inst.dst_vreg), "xmm0", frame);
+                } else {
+                    store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax",
+                                      "al", frame);
+                }
+            }
+            break;
+        }
+        case Opcode::CallIndirect: {
+            for (size_t i = 5; i < inst.operands.size(); ++i) {
+                uint32_t slot_off = 32 + static_cast<uint32_t>((i - 5) * 8);
+                if (inst.operands[i].type == IRType::F64) {
+                    load_operand_to_xmm(inst.operands[i], "xmm0", frame);
+                    os_ << "  movsd QWORD PTR [rsp + " << slot_off << "], xmm0\n";
+                } else {
+                    load_operand_to_reg(inst.operands[i], "rax", "eax", "al", frame);
+                    os_ << "  mov QWORD PTR [rsp + " << slot_off << "], rax\n";
+                }
+            }
+            size_t num_args = inst.operands.size() > 1 ? inst.operands.size() - 1 : 0;
+            size_t reg_args = std::min<size_t>(num_args, 4);
+            for (size_t i = 0; i < reg_args; ++i) {
+                const Operand& arg = inst.operands[i + 1];
+                if (arg.type == IRType::F64) {
+                    load_operand_to_xmm(arg, xmm_for_arg(i), frame);
+                    if (inst.is_variadic) {
+                        os_ << "  movq " << reg64_for_arg(i) << ", " << xmm_for_arg(i) << "\n";
+                    }
+                } else {
+                    load_operand_to_reg(arg, reg64_for_arg(i), reg32_for_arg(i), reg8_for_arg(i),
+                                        frame);
+                }
+            }
+            load_operand_to_reg(inst.operands[0], "r10", "r10d", "r10b", frame);
+            os_ << "  call r10\n";
             if (inst.dst_vreg >= 0 && inst.type != IRType::Void) {
                 if (inst.type == IRType::F64) {
                     store_xmm_to_vreg(static_cast<uint32_t>(inst.dst_vreg), "xmm0", frame);

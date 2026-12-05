@@ -473,6 +473,79 @@ CPPC_TEST(mangler_operators) {
         std::string("_ZN3VecaSEi"));
 }
 
+CPPC_TEST(inheritance_layout_and_vtable) {
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "inh_ok.cpp",
+            "struct Base {\n"
+            "  int a;\n"
+            "  virtual int foo() const { return a; }\n"
+            "  virtual int bar() const { return a + 1; }\n"
+            "};\n"
+            "struct Derived : public Base {\n"
+            "  int b;\n"
+            "  int foo() const override { return a + b; }\n"
+            "  virtual int baz() const { return b; }\n"
+            "};\n"
+            "int main() { Derived d; return d.foo(); }\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(sema.analyze(*tu));
+        const StructType* base_st = tu->structs[0]->resolved_type;
+        const StructType* der_st = tu->structs[1]->resolved_type;
+        CPPC_ASSERT(base_st != nullptr && der_st != nullptr);
+        CPPC_ASSERT(base_st->has_vptr());
+        CPPC_ASSERT_EQ(base_st->vptr_offset(), 0u);
+        CPPC_ASSERT_EQ(base_st->fields()[0].offset, 8u);
+        CPPC_ASSERT_EQ(base_st->size_bytes(), 16u);
+        CPPC_ASSERT_EQ(base_st->vtable().size(), 2u);
+        CPPC_ASSERT_EQ(base_st->vtable_symbol(), std::string("_ZTV4Base"));
+
+        CPPC_ASSERT(der_st->has_vptr());
+        CPPC_ASSERT_EQ(der_st->vptr_offset(), 0u);
+        CPPC_ASSERT_EQ(der_st->fields()[0].offset, 16u);
+        CPPC_ASSERT_EQ(der_st->vtable().size(), 3u);
+        CPPC_ASSERT_EQ(der_st->vtable_symbol(), std::string("_ZTV7Derived"));
+    }
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "inh_bad_override.cpp",
+            "struct Base { virtual int f() const { return 1; } };\n"
+            "struct Derived : public Base {\n"
+            "  int nope() const override { return 2; }\n"
+            "};\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT_EQ(diags.error_count(), 1u);
+    }
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "inh_abstract.cpp",
+            "struct Abs { virtual int f() const = 0; };\n"
+            "int main() { Abs a; return 0; }\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT_EQ(diags.error_count(), 1u);
+    }
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }

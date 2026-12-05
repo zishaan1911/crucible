@@ -172,7 +172,12 @@ void ASTPrinter::print_type(const TypeExpr* t) {
 
 void ASTPrinter::print_struct(const StructDecl& st) {
     indent();
-    os_ << (st.is_class ? "ClassDecl " : "StructDecl ") << st.name << "\n";
+    os_ << (st.is_class ? "ClassDecl " : "StructDecl ") << st.name;
+    if (st.base_type) {
+        os_ << " : ";
+        print_type(st.base_type.get());
+    }
+    os_ << "\n";
     ++depth_;
     for (const auto& f : st.fields) {
         indent();
@@ -241,6 +246,10 @@ void ASTPrinter::print_function(const FunctionDecl& fn) {
         os_ << "...";
     }
     os_ << ")";
+    if (fn.is_const_method) os_ << " const";
+    if (fn.is_virtual) os_ << " virtual";
+    if (fn.is_override) os_ << " override";
+    if (fn.is_pure_virtual) os_ << " = 0";
     if (!fn.body) {
         os_ << " [decl]\n";
         return;

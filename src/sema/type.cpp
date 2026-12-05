@@ -81,9 +81,38 @@ std::string StructType::to_string() const {
     return out + name_;
 }
 
-const FieldInfo* StructType::find_field(const std::string& fname) const {
+const FieldInfo* StructType::find_own_field(const std::string& fname) const {
     for (const auto& f : fields_) {
         if (f.name == fname) return &f;
+    }
+    return nullptr;
+}
+
+std::pair<const FieldInfo*, const StructType*> StructType::find_field_with_owner(
+    const std::string& fname) const {
+    if (const FieldInfo* f = find_own_field(fname)) {
+        return {f, this};
+    }
+    if (base_) {
+        return base_->find_field_with_owner(fname);
+    }
+    return {nullptr, nullptr};
+}
+
+const FieldInfo* StructType::find_field(const std::string& fname) const {
+    return find_field_with_owner(fname).first;
+}
+
+bool StructType::is_derived_from(const StructType* potential_base) const {
+    for (const StructType* cur = this; cur != nullptr; cur = cur->base_) {
+        if (cur == potential_base) return true;
+    }
+    return false;
+}
+
+FunctionDecl* StructType::effective_destructor() const {
+    for (const StructType* cur = this; cur != nullptr; cur = cur->base_) {
+        if (cur->dtor_) return cur->dtor_;
     }
     return nullptr;
 }
@@ -91,6 +120,23 @@ const FieldInfo* StructType::find_field(const std::string& fname) const {
 void StructType::compute_layout() {
     uint32_t offset = 0;
     uint32_t max_align = 1;
+    if (base_) {
+        offset = base_->size_bytes();
+        max_align = base_->align_bytes();
+        if (base_->has_vptr_) {
+            vptr_offset_ = base_->vptr_offset_;
+        } else if (has_vptr_) {
+            uint32_t rem = offset % 8;
+            if (rem != 0) offset += (8 - rem);
+            vptr_offset_ = offset;
+            offset += 8;
+            if (max_align < 8) max_align = 8;
+        }
+    } else if (has_vptr_) {
+        vptr_offset_ = 0;
+        offset = 8;
+        max_align = 8;
+    }
     for (auto& f : fields_) {
         uint32_t fa = f.type ? f.type->align_bytes() : 1;
         uint32_t fs = f.type ? f.type->size_bytes() : 1;

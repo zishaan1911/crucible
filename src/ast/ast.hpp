@@ -180,6 +180,7 @@ struct MethodCallExpr : Expr {
     bool is_arrow = false;
     std::vector<std::unique_ptr<Expr>> args;
     FunctionDecl* resolved_method = nullptr;
+    bool is_nonvirtual_call = false;
 
     MethodCallExpr(SourceSpan s, std::unique_ptr<Expr> obj, std::string name, bool arrow,
                    std::vector<std::unique_ptr<Expr>> a)
@@ -320,6 +321,7 @@ struct CallExpr : Expr {
     FunctionDecl* resolved_callee = nullptr;
     bool is_implicit_this_call = false;
     bool is_functor_call = false;
+    bool is_nonvirtual_call = false;
 
     CallExpr(SourceSpan s, std::string name, std::unique_ptr<Expr> c,
              std::vector<std::unique_ptr<Expr>> a)
@@ -539,6 +541,8 @@ struct MemberInit {
     std::string field_name;
     std::vector<std::unique_ptr<Expr>> args;
     const FieldInfo* resolved_field = nullptr;
+    bool is_base_init = false;
+    FunctionDecl* resolved_ctor = nullptr;
 };
 
 struct FieldDecl {
@@ -561,6 +565,10 @@ struct FunctionDecl {
     bool is_const_method = false;
     bool is_constructor = false;
     bool is_destructor = false;
+    bool is_virtual = false;
+    bool is_override = false;
+    bool is_pure_virtual = false;
+    int32_t vtable_index = -1;
     AccessSpecifier access = AccessSpecifier::Public;
     std::string owner_struct_name;
     const StructType* owner_struct = nullptr;
@@ -576,6 +584,8 @@ struct StructDecl {
     bool is_class = false;
     std::string name;
     std::vector<std::string> namespace_path;
+    std::unique_ptr<TypeExpr> base_type;
+    AccessSpecifier base_access = AccessSpecifier::Public;
     std::vector<FieldDecl> fields;
     std::vector<std::unique_ptr<FunctionDecl>> methods;
     StructType* resolved_type = nullptr;
