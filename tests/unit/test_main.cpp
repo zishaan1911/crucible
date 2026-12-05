@@ -8,6 +8,7 @@
 #include "ir/ir_verifier.hpp"
 #include "lex/lexer.hpp"
 #include "parse/parser.hpp"
+#include "preprocess/preprocessor.hpp"
 #include "sema/sema.hpp"
 
 #include <sstream>
@@ -180,6 +181,85 @@ CPPC_TEST(ir_verifier_rejects_malformed_ir) {
         std::string err;
         CPPC_ASSERT(!IRVerifier::verify_function(fn, &err));
     }
+}
+
+CPPC_TEST(preprocessor_object_and_func_macros) {
+    SourceManager sm;
+    DiagnosticEngine diags(sm);
+    Preprocessor pp(sm, diags);
+    auto fid = pp.preprocess_string("pp1.cpp",
+                                    "#define VAL 10\n"
+                                    "#define ADD(a, b) ((a) + (b))\n"
+                                    "int x = ADD(VAL, 5);\n");
+    CPPC_ASSERT(fid.has_value());
+    CPPC_ASSERT(!diags.has_errors());
+    const std::string& out = sm.get_content(*fid);
+    CPPC_ASSERT(out.find("int x = ((10) + (5));") != std::string::npos);
+}
+
+CPPC_TEST(preprocessor_stringize_and_paste) {
+    SourceManager sm;
+    DiagnosticEngine diags(sm);
+    Preprocessor pp(sm, diags);
+    auto fid = pp.preprocess_string("pp2.cpp",
+                                    "#define JOIN(a, b) a##b\n"
+                                    "#define STR(x) #x\n"
+                                    "int JOIN(my, Var) = 7;\n"
+                                    "const char* s = STR(hello world);\n");
+    CPPC_ASSERT(fid.has_value());
+    CPPC_ASSERT(!diags.has_errors());
+    const std::string& out = sm.get_content(*fid);
+    CPPC_ASSERT(out.find("int myVar = 7;") != std::string::npos);
+    CPPC_ASSERT(out.find("\"hello world\"") != std::string::npos);
+}
+
+CPPC_TEST(preprocessor_conditionals_and_if_expr) {
+    SourceManager sm;
+    DiagnosticEngine diags(sm);
+    Preprocessor pp(sm, diags);
+    auto fid = pp.preprocess_string("pp3.cpp",
+                                    "#define VER 2\n"
+                                    "#if defined(VER) && (VER == 1)\n"
+                                    "int a = 1;\n"
+                                    "#elif VER == 2 && !defined(MISSING)\n"
+                                    "int a = 2;\n"
+                                    "#else\n"
+                                    "int a = 3;\n"
+                                    "#endif\n"
+                                    "#undef VER\n"
+                                    "#ifndef VER\n"
+                                    "int b = 4;\n"
+                                    "#endif\n");
+    CPPC_ASSERT(fid.has_value());
+    CPPC_ASSERT(!diags.has_errors());
+    const std::string& out = sm.get_content(*fid);
+    CPPC_ASSERT(out.find("int a = 2;") != std::string::npos);
+    CPPC_ASSERT(out.find("int a = 1;") == std::string::npos);
+    CPPC_ASSERT(out.find("int a = 3;") == std::string::npos);
+    CPPC_ASSERT(out.find("int b = 4;") != std::string::npos);
+}
+
+CPPC_TEST(preprocessor_recursion_guard) {
+    SourceManager sm;
+    DiagnosticEngine diags(sm);
+    Preprocessor pp(sm, diags);
+    auto fid = pp.preprocess_string("pp4.cpp",
+                                    "#define SELF SELF + 1\n"
+                                    "int x = SELF;\n");
+    CPPC_ASSERT(fid.has_value());
+    CPPC_ASSERT(!diags.has_errors());
+    CPPC_ASSERT(sm.get_content(*fid).find("int x = SELF + 1;") != std::string::npos);
+}
+
+CPPC_TEST(preprocessor_unterminated_if_error) {
+    SourceManager sm;
+    DiagnosticEngine diags(sm);
+    Preprocessor pp(sm, diags);
+    auto fid = pp.preprocess_string("pp5.cpp",
+                                    "#ifdef __CPPC__\n"
+                                    "int x = 1;\n");
+    CPPC_ASSERT(!fid.has_value());
+    CPPC_ASSERT(diags.has_errors());
 }
 
 int main() {

@@ -8,18 +8,22 @@
 #include "ir/ir_verifier.hpp"
 #include "lex/lexer.hpp"
 #include "parse/parser.hpp"
+#include "preprocess/preprocessor.hpp"
 #include "sema/sema.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
 struct CliOptions {
     std::string input_path;
     std::string output_path;
+    std::vector<std::string> include_dirs;
+    bool emit_pp = false;
     bool emit_ast = false;
     bool emit_ir = false;
     bool emit_asm = false;
@@ -32,6 +36,8 @@ void print_usage(std::ostream& os) {
     os << "Usage: cppc [options] <input.cpp>\n"
        << "Options:\n"
        << "  -o <file>      Write output to <file>\n"
+       << "  -I <dir>       Add directory to include search path\n"
+       << "  -E, --emit-pp  Run preprocessor only and print output\n"
        << "  -S             Emit assembly (.s) instead of linking\n"
        << "  -c             Emit object file (.o) instead of linking\n"
        << "  -O0 / -O1      Optimization level (default -O0)\n"
@@ -47,6 +53,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
         if (arg == "-h" || arg == "--help") {
             print_usage(std::cout);
             return false;
+        } else if (arg == "-E" || arg == "--emit-pp") {
+            opts.emit_pp = true;
         } else if (arg == "--emit-ast") {
             opts.emit_ast = true;
         } else if (arg == "--emit-ir") {
@@ -61,6 +69,14 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.opt_level = 0;
         } else if (arg == "-O1") {
             opts.opt_level = 1;
+        } else if (arg == "-I") {
+            if (i + 1 >= argc) {
+                std::cerr << "cppc: error: missing directory after '-I'\n";
+                return false;
+            }
+            opts.include_dirs.push_back(argv[++i]);
+        } else if (arg.rfind("-I", 0) == 0 && arg.size() > 2) {
+            opts.include_dirs.push_back(arg.substr(2));
         } else if (arg == "-o") {
             if (i + 1 >= argc) {
                 std::cerr << "cppc: error: missing filename after '-o'\n";
@@ -95,13 +111,22 @@ int main(int argc, char** argv) {
     }
 
     cppc::SourceManager sm;
-    auto file_id = sm.load_file(opts.input_path);
+    cppc::DiagnosticEngine diags(sm);
+    cppc::Preprocessor pp(sm, diags, opts.include_dirs);
+    auto file_id = pp.preprocess_file(opts.input_path);
+    if (diags.has_errors()) {
+        diags.print_all(std::cerr);
+        return 1;
+    }
     if (!file_id.has_value()) {
         std::cerr << "cppc: error: could not open file '" << opts.input_path << "'\n";
         return 1;
     }
+    if (opts.emit_pp) {
+        std::cout << sm.get_content(*file_id);
+        return 0;
+    }
 
-    cppc::DiagnosticEngine diags(sm);
     cppc::Lexer lexer(sm, *file_id, diags);
     auto tokens = lexer.tokenize_all();
     if (diags.has_errors()) {

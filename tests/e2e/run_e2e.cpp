@@ -169,12 +169,15 @@ int main() {
     fs::create_directories(tmp_dir);
 
     std::vector<fs::path> files;
-    for (const auto& entry : fs::directory_iterator(cases_dir)) {
+    for (const auto& entry : fs::recursive_directory_iterator(cases_dir)) {
         if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
             files.push_back(entry.path());
         }
     }
-    std::sort(files.begin(), files.end());
+    std::sort(files.begin(), files.end(), [&](const fs::path& a, const fs::path& b) {
+        return fs::relative(a, cases_dir).generic_string() <
+               fs::relative(b, cases_dir).generic_string();
+    });
 
     if (files.empty()) {
         std::cerr << "No E2E test cases found in " << cases_dir << "\n";
@@ -184,10 +187,12 @@ int main() {
     int passed = 0;
     int failed = 0;
 
-    for (const auto& f : files) {
+    for (size_t idx = 0; idx < files.size(); ++idx) {
+        const auto& f = files[idx];
         TestSpec spec = parse_spec(f);
-        std::string name = f.filename().string();
-        fs::path out_exe = tmp_dir / (f.stem().string() + ".exe");
+        std::string name = fs::relative(f, cases_dir).generic_string();
+        fs::path out_exe =
+            tmp_dir / (std::to_string(idx) + "_" + f.stem().string() + ".exe");
         std::error_code ec;
         fs::remove(out_exe, ec);
 
