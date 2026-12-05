@@ -11,6 +11,8 @@
 namespace cppc {
 
 class Type;
+class StructType;
+struct FieldInfo;
 struct Symbol;
 struct FunctionDecl;
 
@@ -147,10 +149,55 @@ struct IdentifierExpr : Expr {
     bool is_global_qualified = false;
     std::string name;
     Symbol* resolved_symbol = nullptr;
+    const FieldInfo* resolved_member_field = nullptr;
 
     IdentifierExpr(SourceSpan s, std::string n, std::vector<std::string> ns = {},
                    bool global_qual = false)
         : ns_parts(std::move(ns)), is_global_qualified(global_qual), name(std::move(n)) {
+        span = s;
+    }
+};
+
+struct ThisExpr : Expr {
+    explicit ThisExpr(SourceSpan s) { span = s; }
+};
+
+struct MemberAccessExpr : Expr {
+    std::unique_ptr<Expr> object;
+    std::string member_name;
+    bool is_arrow = false;
+    const FieldInfo* resolved_field = nullptr;
+
+    MemberAccessExpr(SourceSpan s, std::unique_ptr<Expr> obj, std::string name, bool arrow)
+        : object(std::move(obj)), member_name(std::move(name)), is_arrow(arrow) {
+        span = s;
+    }
+};
+
+struct MethodCallExpr : Expr {
+    std::unique_ptr<Expr> object;
+    std::string method_name;
+    bool is_arrow = false;
+    std::vector<std::unique_ptr<Expr>> args;
+    FunctionDecl* resolved_method = nullptr;
+
+    MethodCallExpr(SourceSpan s, std::unique_ptr<Expr> obj, std::string name, bool arrow,
+                   std::vector<std::unique_ptr<Expr>> a)
+        : object(std::move(obj)),
+          method_name(std::move(name)),
+          is_arrow(arrow),
+          args(std::move(a)) {
+        span = s;
+    }
+};
+
+struct ConstructExpr : Expr {
+    std::unique_ptr<TypeExpr> type;
+    std::vector<std::unique_ptr<Expr>> args;
+    FunctionDecl* resolved_ctor = nullptr;
+
+    ConstructExpr(SourceSpan s, std::unique_ptr<TypeExpr> t, std::vector<std::unique_ptr<Expr>> a)
+        : type(std::move(t)), args(std::move(a)) {
         span = s;
     }
 };
@@ -239,6 +286,7 @@ struct CallExpr : Expr {
     std::unique_ptr<Expr> callee;
     std::vector<std::unique_ptr<Expr>> args;
     FunctionDecl* resolved_callee = nullptr;
+    bool is_implicit_this_call = false;
 
     CallExpr(SourceSpan s, std::string name, std::unique_ptr<Expr> c,
              std::vector<std::unique_ptr<Expr>> a)
@@ -314,6 +362,9 @@ struct VarDeclItem {
     std::unique_ptr<TypeExpr> type;
     std::string name;
     std::unique_ptr<Expr> init;
+    std::vector<std::unique_ptr<Expr>> ctor_args;
+    bool is_direct_init = false;
+    FunctionDecl* resolved_ctor = nullptr;
     Symbol* resolved_symbol = nullptr;
 };
 
@@ -442,6 +493,27 @@ struct ParamDecl {
     Symbol* resolved_symbol = nullptr;
 };
 
+enum class AccessSpecifier {
+    Public,
+    Protected,
+    Private,
+};
+
+struct MemberInit {
+    SourceSpan span{};
+    std::string field_name;
+    std::vector<std::unique_ptr<Expr>> args;
+    const FieldInfo* resolved_field = nullptr;
+};
+
+struct FieldDecl {
+    SourceSpan span{};
+    std::unique_ptr<TypeExpr> type;
+    std::string name;
+    std::unique_ptr<Expr> default_init;
+    AccessSpecifier access = AccessSpecifier::Public;
+};
+
 struct FunctionDecl {
     SourceSpan span{};
     std::unique_ptr<TypeExpr> return_type;
@@ -450,9 +522,28 @@ struct FunctionDecl {
     std::unique_ptr<BlockStmt> body;  // nullptr for forward declaration / prototype
     bool is_extern_c = false;
     bool is_variadic = false;
+    bool is_method = false;
+    bool is_const_method = false;
+    bool is_constructor = false;
+    bool is_destructor = false;
+    AccessSpecifier access = AccessSpecifier::Public;
+    std::string owner_struct_name;
+    const StructType* owner_struct = nullptr;
+    std::vector<MemberInit> member_inits;
+    Symbol* this_symbol = nullptr;
     std::vector<std::string> namespace_path;
     const Type* resolved_type = nullptr;
     std::string mangled_name;
+};
+
+struct StructDecl {
+    SourceSpan span{};
+    bool is_class = false;
+    std::string name;
+    std::vector<std::string> namespace_path;
+    std::vector<FieldDecl> fields;
+    std::vector<std::unique_ptr<FunctionDecl>> methods;
+    StructType* resolved_type = nullptr;
 };
 
 struct GlobalVarDecl {
@@ -471,6 +562,7 @@ struct NamespaceDecl {
     std::string name;
     std::vector<TypeAliasDecl> aliases;
     std::vector<UsingNamespaceDecl> using_directives;
+    std::vector<std::unique_ptr<StructDecl>> structs;
     std::vector<std::unique_ptr<GlobalVarDecl>> globals;
     std::vector<std::unique_ptr<FunctionDecl>> functions;
     std::vector<std::unique_ptr<NamespaceDecl>> namespaces;
@@ -479,6 +571,7 @@ struct NamespaceDecl {
 struct TranslationUnit {
     std::vector<TypeAliasDecl> aliases;
     std::vector<UsingNamespaceDecl> using_directives;
+    std::vector<std::unique_ptr<StructDecl>> structs;
     std::vector<std::unique_ptr<GlobalVarDecl>> globals;
     std::vector<std::unique_ptr<FunctionDecl>> functions;
     std::vector<std::unique_ptr<NamespaceDecl>> namespaces;
