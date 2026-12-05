@@ -78,6 +78,10 @@ private:
     void emit_dtors_for_scope(const std::vector<DestructibleVar>& scope);
     void emit_dtors_down_to(size_t target_depth);
     void flush_temp_dtors();
+    void emit_init_vptr(const StructType* st, Operand obj_ptr);
+    void emit_default_init_struct(const StructType* st, Operand obj_ptr, bool zero_scalars = false);
+    void emit_dtor_epilogue();
+    Operand emit_vtable_lookup(const StructType* st, Operand obj_ptr, int32_t slot);
 
     IRModule* cur_mod_ = nullptr;
     IRFunction* cur_fn_ = nullptr;
@@ -94,6 +98,7 @@ private:
     std::vector<std::vector<DestructibleVar>> dtor_scopes_;
     std::vector<DestructibleVar> temp_dtors_;
     bool needs_rt_alloc_decls_ = false;
+    bool cur_fn_is_dtor_ = false;
 };
 
 }  // namespace cppc
