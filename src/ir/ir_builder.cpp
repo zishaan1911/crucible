@@ -172,18 +172,16 @@ void IRBuilder::build_global(const GlobalVarDecl& gv, IRModule& mod) {
     mod.globals.push_back(std::move(ig));
 }
 
-IRModule IRBuilder::build(const TranslationUnit& tu) {
-    IRModule mod;
-    cur_mod_ = &mod;
-    string_pool_.clear();
-
-    for (const auto& gv : tu.globals) {
+void IRBuilder::collect_decls(
+    const std::vector<std::unique_ptr<GlobalVarDecl>>& globals,
+    const std::vector<std::unique_ptr<FunctionDecl>>& functions,
+    const std::vector<std::unique_ptr<NamespaceDecl>>& namespaces, IRModule& mod,
+    std::unordered_map<std::string, const FunctionDecl*>& unique_fns,
+    std::vector<std::string>& order) {
+    for (const auto& gv : globals) {
         build_global(*gv, mod);
     }
-
-    std::unordered_map<std::string, const FunctionDecl*> unique_fns;
-    std::vector<std::string> order;
-    for (const auto& fn : tu.functions) {
+    for (const auto& fn : functions) {
         auto it = unique_fns.find(fn->mangled_name);
         if (it == unique_fns.end()) {
             unique_fns.emplace(fn->mangled_name, fn.get());
@@ -192,6 +190,19 @@ IRModule IRBuilder::build(const TranslationUnit& tu) {
             it->second = fn.get();
         }
     }
+    for (const auto& ns : namespaces) {
+        collect_decls(ns->globals, ns->functions, ns->namespaces, mod, unique_fns, order);
+    }
+}
+
+IRModule IRBuilder::build(const TranslationUnit& tu) {
+    IRModule mod;
+    cur_mod_ = &mod;
+    string_pool_.clear();
+
+    std::unordered_map<std::string, const FunctionDecl*> unique_fns;
+    std::vector<std::string> order;
+    collect_decls(tu.globals, tu.functions, tu.namespaces, mod, unique_fns, order);
 
     for (const auto& name : order) {
         mod.functions.emplace_back();
@@ -1259,6 +1270,31 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
                     }
                 }
                 call.operands.push_back(av);
+            }
+        }
+        // Fill omitted trailing default arguments
+        if (fn_type && c->resolved_callee) {
+            for (size_t i = c->args.size(); i < fn_type->params().size(); ++i) {
+                const Expr* def_e = c->resolved_callee->params[i].default_value.get();
+                if (!def_e) continue;
+                if (fn_type->params()[i]->is_reference()) {
+                    const Type* elem_t = fn_type->params()[i]->strip_ref()->unqualified();
+                    IRType elem_ir = map_type(elem_t);
+                    uint32_t tmp = create_entry_alloca(elem_ir, elem_t->size_bytes(),
+                                                       elem_t->align_bytes());
+                    Operand val = coerce_to(lower_expr(*def_e), def_e->resolved_type, elem_t);
+                    Instruction st_tmp;
+                    st_tmp.op = Opcode::Store;
+                    st_tmp.type = IRType::Void;
+                    st_tmp.operands.push_back(Operand::vreg(tmp, IRType::Ptr));
+                    st_tmp.operands.push_back(val);
+                    emit(std::move(st_tmp));
+                    call.operands.push_back(Operand::vreg(tmp, IRType::Ptr));
+                } else {
+                    Operand dv = coerce_to(lower_expr(*def_e), def_e->resolved_type,
+                                           fn_type->params()[i]);
+                    call.operands.push_back(dv);
+                }
             }
         }
         if (ret_t != IRType::Void) {
