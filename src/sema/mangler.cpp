@@ -10,6 +10,28 @@ std::string encode_len_name(const std::string& s) {
     return std::to_string(s.size()) + s;
 }
 
+std::string encode_operator_or_name(const std::string& name) {
+    if (name == "operator+") return "pl";
+    if (name == "operator-") return "mi";
+    if (name == "operator*") return "ml";
+    if (name == "operator/") return "dv";
+    if (name == "operator%") return "rm";
+    if (name == "operator==") return "eq";
+    if (name == "operator!=") return "ne";
+    if (name == "operator<") return "lt";
+    if (name == "operator<=") return "le";
+    if (name == "operator>") return "gt";
+    if (name == "operator>=") return "ge";
+    if (name == "operator<<") return "ls";
+    if (name == "operator>>") return "rs";
+    if (name == "operator+=") return "pL";
+    if (name == "operator-=") return "mI";
+    if (name == "operator=") return "aS";
+    if (name == "operator[]") return "ix";
+    if (name == "operator()") return "cl";
+    return encode_len_name(name);
+}
+
 }  // namespace
 
 std::string Mangler::mangle_type(const Type* type) {
@@ -80,9 +102,9 @@ std::string Mangler::mangle_function(const std::vector<std::string>& ns_path,
         for (const auto& ns : ns_path) {
             ss << encode_len_name(ns);
         }
-        ss << encode_len_name(name) << "E";
+        ss << encode_operator_or_name(name) << "E";
     } else {
-        ss << encode_len_name(name);
+        ss << encode_operator_or_name(name);
     }
 
     if (param_types.empty() && !is_variadic) {
@@ -115,7 +137,7 @@ std::string Mangler::mangle_method(const std::vector<std::string>& ns_path,
     } else if (is_dtor) {
         ss << "D1";
     } else {
-        ss << encode_len_name(method_name);
+        ss << encode_operator_or_name(method_name);
     }
     ss << "E";
     if (param_types.empty()) {

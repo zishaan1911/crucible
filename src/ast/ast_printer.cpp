@@ -393,6 +393,19 @@ void ASTPrinter::print_expr(const Expr& e) {
         ++depth_;
         for (const auto& arg : ce->args) print_expr(*arg);
         --depth_;
+    } else if (auto* ne = dynamic_cast<const NewExpr*>(&e)) {
+        os_ << "NewExpr ";
+        print_type(ne->alloc_type.get());
+        os_ << "\n";
+        ++depth_;
+        if (ne->array_size) print_expr(*ne->array_size);
+        for (const auto& arg : ne->args) print_expr(*arg);
+        --depth_;
+    } else if (auto* de = dynamic_cast<const DeleteExpr*>(&e)) {
+        os_ << "DeleteExpr" << (de->is_array ? "[]" : "") << "\n";
+        ++depth_;
+        if (de->expr) print_expr(*de->expr);
+        --depth_;
     } else if (auto* u = dynamic_cast<const UnaryExpr*>(&e)) {
         os_ << "UnaryExpr " << unary_op_str(u->op) << "\n";
         ++depth_;
