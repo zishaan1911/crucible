@@ -91,6 +91,9 @@ void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
             printer.depth_ = 1;
         }
     }
+    for (const auto& st : tu.structs) {
+        printer.print_struct(*st);
+    }
     for (const auto& ns : tu.namespaces) {
         printer.print_namespace(*ns);
     }
@@ -167,6 +170,22 @@ void ASTPrinter::print_type(const TypeExpr* t) {
     os_ << "<type>";
 }
 
+void ASTPrinter::print_struct(const StructDecl& st) {
+    indent();
+    os_ << (st.is_class ? "ClassDecl " : "StructDecl ") << st.name << "\n";
+    ++depth_;
+    for (const auto& f : st.fields) {
+        indent();
+        os_ << "Field ";
+        print_type(f.type.get());
+        os_ << " " << f.name << "\n";
+    }
+    for (const auto& m : st.methods) {
+        print_function(*m);
+    }
+    --depth_;
+}
+
 void ASTPrinter::print_namespace(const NamespaceDecl& ns) {
     indent();
     os_ << "NamespaceDecl " << ns.name << "\n";
@@ -192,6 +211,9 @@ void ASTPrinter::print_namespace(const NamespaceDecl& ns) {
         os_ << "GlobalVarDecl ";
         print_type(gv->type.get());
         os_ << " " << gv->name << "\n";
+    }
+    for (const auto& st : ns.structs) {
+        print_struct(*st);
     }
     for (const auto& sub : ns.namespaces) {
         print_namespace(*sub);
@@ -351,6 +373,26 @@ void ASTPrinter::print_expr(const Expr& e) {
             os_ << p << "::";
         }
         os_ << id->name << "\n";
+    } else if (dynamic_cast<const ThisExpr*>(&e)) {
+        os_ << "ThisExpr\n";
+    } else if (auto* ma = dynamic_cast<const MemberAccessExpr*>(&e)) {
+        os_ << "MemberAccess " << (ma->is_arrow ? "->" : ".") << ma->member_name << "\n";
+        ++depth_;
+        print_expr(*ma->object);
+        --depth_;
+    } else if (auto* mc = dynamic_cast<const MethodCallExpr*>(&e)) {
+        os_ << "MethodCall " << (mc->is_arrow ? "->" : ".") << mc->method_name << "\n";
+        ++depth_;
+        print_expr(*mc->object);
+        for (const auto& arg : mc->args) print_expr(*arg);
+        --depth_;
+    } else if (auto* ce = dynamic_cast<const ConstructExpr*>(&e)) {
+        os_ << "ConstructExpr ";
+        print_type(ce->type.get());
+        os_ << "\n";
+        ++depth_;
+        for (const auto& arg : ce->args) print_expr(*arg);
+        --depth_;
     } else if (auto* u = dynamic_cast<const UnaryExpr*>(&e)) {
         os_ << "UnaryExpr " << unary_op_str(u->op) << "\n";
         ++depth_;

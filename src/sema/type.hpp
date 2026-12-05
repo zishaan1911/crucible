@@ -7,6 +7,8 @@
 
 namespace cppc {
 
+struct FunctionDecl;
+
 enum class TypeKind {
     Error,
     Void,
@@ -27,6 +29,7 @@ enum class TypeKind {
     Reference,
     Array,
     Const,
+    Struct,
     Function,
 };
 
@@ -52,6 +55,7 @@ public:
     bool is_pointer() const { return unqualified()->kind() == TypeKind::Pointer; }
     bool is_reference() const { return kind() == TypeKind::Reference; }
     bool is_array() const { return unqualified()->kind() == TypeKind::Array; }
+    bool is_struct() const { return unqualified()->kind() == TypeKind::Struct; }
 
     bool is_integer() const {
         switch (unqualified()->kind()) {
@@ -199,6 +203,59 @@ private:
     bool is_variadic_ = false;
 };
 
+enum class Access {
+    Public,
+    Protected,
+    Private,
+};
+
+struct FieldInfo {
+    std::string name;
+    const Type* type = nullptr;
+    uint32_t offset = 0;
+    Access access = Access::Public;
+};
+
+class StructType : public Type {
+public:
+    StructType(std::string name, std::vector<std::string> ns_path, bool is_class)
+        : name_(std::move(name)), ns_path_(std::move(ns_path)), is_class_(is_class) {}
+
+    TypeKind kind() const override { return TypeKind::Struct; }
+    std::string to_string() const override;
+    uint32_t size_bytes() const override { return size_; }
+    uint32_t align_bytes() const override { return align_; }
+
+    const std::string& name() const { return name_; }
+    const std::vector<std::string>& ns_path() const { return ns_path_; }
+    bool is_class() const { return is_class_; }
+    bool is_complete() const { return is_complete_; }
+
+    std::vector<FieldInfo>& fields() { return fields_; }
+    const std::vector<FieldInfo>& fields() const { return fields_; }
+    std::vector<FunctionDecl*>& methods() { return methods_; }
+    const std::vector<FunctionDecl*>& methods() const { return methods_; }
+    std::vector<FunctionDecl*>& ctors() { return ctors_; }
+    const std::vector<FunctionDecl*>& ctors() const { return ctors_; }
+    FunctionDecl* destructor() const { return dtor_; }
+    void set_destructor(FunctionDecl* d) { dtor_ = d; }
+
+    const FieldInfo* find_field(const std::string& fname) const;
+    void compute_layout();
+
+private:
+    std::string name_;
+    std::vector<std::string> ns_path_;
+    bool is_class_ = false;
+    bool is_complete_ = false;
+    uint32_t size_ = 1;
+    uint32_t align_ = 1;
+    std::vector<FieldInfo> fields_;
+    std::vector<FunctionDecl*> methods_;
+    std::vector<FunctionDecl*> ctors_;
+    FunctionDecl* dtor_ = nullptr;
+};
+
 class TypeArena {
 public:
     TypeArena();
@@ -225,6 +282,8 @@ public:
     const ArrayType* get_array_type(const Type* elem, uint64_t count);
     const FunctionType* get_function_type(const Type* ret, std::vector<const Type*> params,
                                           bool is_variadic = false);
+    StructType* create_struct_type(std::string name, std::vector<std::string> ns_path,
+                                   bool is_class);
 
 private:
     std::unique_ptr<BuiltinType> error_;
@@ -248,6 +307,7 @@ private:
     std::vector<std::unique_ptr<ReferenceType>> ref_types_;
     std::vector<std::unique_ptr<ArrayType>> arr_types_;
     std::vector<std::unique_ptr<FunctionType>> fn_types_;
+    std::vector<std::unique_ptr<StructType>> struct_types_;
 };
 
 }  // namespace cppc

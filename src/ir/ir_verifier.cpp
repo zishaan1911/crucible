@@ -228,6 +228,13 @@ bool IRVerifier::verify_function(const IRFunction& fn, std::string* err_out) {
                         return fail(err_out, "invalid store in @" + fn.name);
                     }
                     break;
+                case Opcode::Memcpy:
+                    if (inst.dst_vreg >= 0 || inst.operands.size() != 2 ||
+                        inst.operands[0].type != IRType::Ptr ||
+                        inst.operands[1].type != IRType::Ptr || inst.alloc_size == 0) {
+                        return fail(err_out, "invalid memcpy in @" + fn.name);
+                    }
+                    break;
                 case Opcode::Add:
                 case Opcode::Sub:
                 case Opcode::Mul:

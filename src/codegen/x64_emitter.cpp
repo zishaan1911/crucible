@@ -406,6 +406,35 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
             }
             break;
         }
+        case Opcode::Memcpy: {
+            load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+            load_operand_to_reg(inst.operands[1], "rcx", "ecx", "cl", frame);
+            uint32_t off = 0;
+            uint32_t rem = inst.alloc_size;
+            while (rem >= 8) {
+                os_ << "  mov r8, QWORD PTR [rcx + " << off << "]\n";
+                os_ << "  mov QWORD PTR [rax + " << off << "], r8\n";
+                off += 8;
+                rem -= 8;
+            }
+            if (rem >= 4) {
+                os_ << "  mov r8d, DWORD PTR [rcx + " << off << "]\n";
+                os_ << "  mov DWORD PTR [rax + " << off << "], r8d\n";
+                off += 4;
+                rem -= 4;
+            }
+            if (rem >= 2) {
+                os_ << "  mov r8w, WORD PTR [rcx + " << off << "]\n";
+                os_ << "  mov WORD PTR [rax + " << off << "], r8w\n";
+                off += 2;
+                rem -= 2;
+            }
+            if (rem >= 1) {
+                os_ << "  mov r8b, BYTE PTR [rcx + " << off << "]\n";
+                os_ << "  mov BYTE PTR [rax + " << off << "], r8b\n";
+            }
+            break;
+        }
         case Opcode::Add:
         case Opcode::Sub:
         case Opcode::Mul:

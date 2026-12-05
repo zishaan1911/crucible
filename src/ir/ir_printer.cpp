@@ -12,6 +12,7 @@ const char* opcode_name(Opcode op) {
         case Opcode::GlobalAddr: return "global_addr";
         case Opcode::Load: return "load";
         case Opcode::Store: return "store";
+        case Opcode::Memcpy: return "memcpy";
         case Opcode::Add: return "add";
         case Opcode::Sub: return "sub";
         case Opcode::Mul: return "mul";
@@ -113,6 +114,15 @@ void print_inst(const Instruction& inst, const IRFunction& fn, std::ostream& os)
                 print_operand(inst.operands[1], os);
                 os << ", ";
                 print_operand(inst.operands[0], os);
+            }
+            break;
+        case Opcode::Memcpy:
+            os << " ";
+            if (inst.operands.size() >= 2) {
+                print_operand(inst.operands[0], os);
+                os << ", ";
+                print_operand(inst.operands[1], os);
+                os << ", size " << inst.alloc_size;
             }
             break;
         case Opcode::Call:

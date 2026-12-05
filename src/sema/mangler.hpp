@@ -14,6 +14,13 @@ public:
                                        const std::vector<const Type*>& param_types,
                                        bool is_extern_c, bool is_variadic = false);
 
+    static std::string mangle_method(const std::vector<std::string>& ns_path,
+                                     const std::string& struct_name,
+                                     const std::string& method_name,
+                                     const std::vector<const Type*>& param_types,
+                                     bool is_const_method, bool is_ctor = false,
+                                     bool is_dtor = false);
+
     static std::string mangle_global(const std::vector<std::string>& ns_path,
                                      const std::string& name, bool is_extern_c);
 

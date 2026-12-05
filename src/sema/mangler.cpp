@@ -46,6 +46,19 @@ std::string Mangler::mangle_type(const Type* type) {
             auto* at = static_cast<const ArrayType*>(type);
             return "A" + std::to_string(at->count()) + "_" + mangle_type(at->element_type());
         }
+        case TypeKind::Struct: {
+            auto* st = static_cast<const StructType*>(type);
+            if (st->ns_path().empty()) {
+                return encode_len_name(st->name());
+            }
+            std::ostringstream ss;
+            ss << "N";
+            for (const auto& ns : st->ns_path()) {
+                ss << encode_len_name(ns);
+            }
+            ss << encode_len_name(st->name()) << "E";
+            return ss.str();
+        }
         case TypeKind::Function:
             return "F";
     }
@@ -80,6 +93,36 @@ std::string Mangler::mangle_function(const std::vector<std::string>& ns_path,
         }
         if (is_variadic) {
             ss << "z";
+        }
+    }
+    return ss.str();
+}
+
+std::string Mangler::mangle_method(const std::vector<std::string>& ns_path,
+                                   const std::string& struct_name,
+                                   const std::string& method_name,
+                                   const std::vector<const Type*>& param_types,
+                                   bool is_const_method, bool is_ctor, bool is_dtor) {
+    std::ostringstream ss;
+    ss << "_ZN";
+    if (is_const_method) ss << "K";
+    for (const auto& ns : ns_path) {
+        ss << encode_len_name(ns);
+    }
+    ss << encode_len_name(struct_name);
+    if (is_ctor) {
+        ss << "C1";
+    } else if (is_dtor) {
+        ss << "D1";
+    } else {
+        ss << encode_len_name(method_name);
+    }
+    ss << "E";
+    if (param_types.empty()) {
+        ss << "v";
+    } else {
+        for (const Type* pt : param_types) {
+            ss << mangle_type(pt);
         }
     }
     return ss.str();
