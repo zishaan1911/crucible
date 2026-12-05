@@ -12,7 +12,8 @@ std::unique_ptr<TypeExpr> clone_type_expr(const TypeExpr* t) {
         return std::make_unique<BuiltinTypeExpr>(b->span, b->kind);
     }
     if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
-        return std::make_unique<NamedTypeExpr>(n->span, n->name);
+        return std::make_unique<NamedTypeExpr>(n->span, n->name, n->ns_parts,
+                                               n->is_global_qualified);
     }
     if (auto* q = dynamic_cast<const QualTypeExpr*>(t)) {
         return std::make_unique<QualTypeExpr>(q->span, q->is_const, clone_type_expr(q->inner.get()));
@@ -226,7 +227,7 @@ void Parser::synchronize_top_level() {
             return;
         }
         if (starts_type() || check(TokenKind::KwExtern) || check(TokenKind::KwTypedef) ||
-            check(TokenKind::KwUsing)) {
+            check(TokenKind::KwUsing) || check(TokenKind::KwNamespace)) {
             return;
         }
         advance();
@@ -273,9 +274,43 @@ bool Parser::starts_type(size_t offset) const {
         case TokenKind::KwDouble:
             return true;
         case TokenKind::Identifier:
-            return known_type_names_.count(tok.lexeme) > 0;
+        case TokenKind::ColonColon: {
+            size_t i = offset;
+            bool had_cc = false;
+            if (peek(i).kind == TokenKind::ColonColon) {
+                had_cc = true;
+                ++i;
+            }
+            std::string qname;
+            while (peek(i).kind == TokenKind::Identifier &&
+                   peek(i + 1).kind == TokenKind::ColonColon) {
+                if (!qname.empty()) qname += "::";
+                qname += peek(i).lexeme;
+                i += 2;
+            }
+            if (peek(i).kind != TokenKind::Identifier) return false;
+            if (qname.empty() && !had_cc) {
+                return known_type_names_.count(peek(i).lexeme) > 0;
+            }
+            if (!qname.empty()) {
+                return known_type_names_.count(qname + "::" + peek(i).lexeme) > 0;
+            }
+            return known_type_names_.count(peek(i).lexeme) > 0;
+        }
         default:
             return false;
+    }
+}
+
+void Parser::register_alias_name(const std::string& name) {
+    known_type_names_.insert(name);
+    if (!namespace_stack_.empty()) {
+        std::string q;
+        for (size_t idx = 0; idx < namespace_stack_.size(); ++idx) {
+            if (idx > 0) q += "::";
+            q += namespace_stack_[idx];
+        }
+        known_type_names_.insert(q + "::" + name);
     }
 }
 
@@ -292,6 +327,8 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
     bool seen_bool = false;
     bool seen_double = false;
     std::string alias_name;
+    std::vector<std::string> alias_ns;
+    bool alias_global_qual = false;
 
     bool any = false;
     while (!at_end()) {
@@ -328,11 +365,17 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
             seen_double = true;
             any = true;
             break;
-        } else if (!seen_void && !seen_bool && !seen_double && !seen_char && !seen_int &&
-                   !seen_short && long_count == 0 && !seen_signed && !seen_unsigned &&
-                   check(TokenKind::Identifier) && known_type_names_.count(peek().lexeme) > 0) {
-            alias_name = advance().lexeme;
-            any = true;
+        } else if (!any && (check(TokenKind::Identifier) || check(TokenKind::ColonColon)) &&
+                   starts_type()) {
+            alias_global_qual = match(TokenKind::ColonColon);
+            while (check(TokenKind::Identifier) && peek(1).kind == TokenKind::ColonColon) {
+                alias_ns.push_back(advance().lexeme);
+                advance();  // '::'
+            }
+            if (check(TokenKind::Identifier)) {
+                alias_name = advance().lexeme;
+                any = true;
+            }
             break;
         } else {
             break;
@@ -354,7 +397,8 @@ std::unique_ptr<TypeExpr> Parser::parse_base_type() {
     std::unique_ptr<TypeExpr> base;
 
     if (!alias_name.empty()) {
-        base = std::make_unique<NamedTypeExpr>(full_span, alias_name);
+        base = std::make_unique<NamedTypeExpr>(full_span, std::move(alias_name),
+                                               std::move(alias_ns), alias_global_qual);
     } else if (seen_void) {
         base = std::make_unique<BuiltinTypeExpr>(full_span, BuiltinTypeExpr::Kind::Void);
     } else if (seen_bool) {
@@ -434,8 +478,10 @@ std::unique_ptr<TypeExpr> Parser::parse_type_id() {
 
 std::unique_ptr<TranslationUnit> Parser::parse_translation_unit() {
     auto tu = std::make_unique<TranslationUnit>();
+    DeclContainer root{tu->aliases, tu->using_directives, tu->globals, tu->functions,
+                       tu->namespaces};
     while (!at_end()) {
-        parse_top_level_into(*tu, false);
+        parse_container_item(root, false);
     }
     return tu;
 }
@@ -453,7 +499,7 @@ std::optional<TypeAliasDecl> Parser::parse_typedef_decl() {
     target = parse_array_suffixes(std::move(target));
     if (!target) return std::nullopt;
     expect(TokenKind::Semicolon, "expected ';' after typedef");
-    known_type_names_.insert(name);
+    register_alias_name(name);
     return TypeAliasDecl{SourceSpan::merge(start_span, previous().span), std::move(name),
                          std::move(target)};
 }
@@ -471,30 +517,118 @@ std::optional<TypeAliasDecl> Parser::parse_using_alias_decl() {
     auto target = parse_type_id();
     if (!target) return std::nullopt;
     expect(TokenKind::Semicolon, "expected ';' after 'using' alias");
-    known_type_names_.insert(name);
+    register_alias_name(name);
     return TypeAliasDecl{SourceSpan::merge(start_span, previous().span), std::move(name),
                          std::move(target)};
 }
 
-void Parser::parse_top_level_into(TranslationUnit& tu, bool is_extern_c) {
+std::optional<UsingNamespaceDecl> Parser::parse_using_namespace() {
+    SourceSpan start_span = advance().span;  // 'using'
+    advance();                               // 'namespace'
+    bool is_global = match(TokenKind::ColonColon);
+    std::vector<std::string> parts;
+    if (!check(TokenKind::Identifier)) {
+        diags_.error(peek().span, "expected namespace name after 'using namespace'");
+        return std::nullopt;
+    }
+    parts.push_back(advance().lexeme);
+    while (match(TokenKind::ColonColon)) {
+        if (!check(TokenKind::Identifier)) {
+            diags_.error(peek().span, "expected identifier after '::'");
+            return std::nullopt;
+        }
+        parts.push_back(advance().lexeme);
+    }
+    expect(TokenKind::Semicolon, "expected ';' after 'using namespace'");
+    return UsingNamespaceDecl{SourceSpan::merge(start_span, previous().span), std::move(parts),
+                              is_global};
+}
+
+void Parser::parse_namespace_into(DeclContainer target) {
+    SourceSpan start_span = advance().span;  // 'namespace'
+    std::vector<std::string> names;
+    if (!check(TokenKind::Identifier)) {
+        diags_.error(peek().span, "expected namespace identifier");
+        synchronize_top_level();
+        return;
+    }
+    names.push_back(advance().lexeme);
+    while (match(TokenKind::ColonColon)) {
+        if (!check(TokenKind::Identifier)) {
+            diags_.error(peek().span, "expected identifier after '::' in namespace");
+            synchronize_top_level();
+            return;
+        }
+        names.push_back(advance().lexeme);
+    }
+
+    if (!expect(TokenKind::LBrace, "expected '{' after namespace name")) {
+        synchronize_top_level();
+        return;
+    }
+
+    // Build nested NamespaceDecls (e.g., namespace a::b { ... })
+    std::vector<std::unique_ptr<NamespaceDecl>> chain;
+    for (const auto& n : names) {
+        auto ns = std::make_unique<NamespaceDecl>();
+        ns->span = start_span;
+        ns->name = n;
+        known_namespaces_.insert(n);
+        namespace_stack_.push_back(n);
+        chain.push_back(std::move(ns));
+    }
+
+    NamespaceDecl* innermost = chain.back().get();
+    DeclContainer inner_target{innermost->aliases, innermost->using_directives, innermost->globals,
+                               innermost->functions, innermost->namespaces};
+    while (!at_end() && !check(TokenKind::RBrace)) {
+        parse_container_item(inner_target, false);
+    }
+    expect(TokenKind::RBrace, "expected '}' to close namespace");
+
+    for (size_t i = 0; i < names.size(); ++i) {
+        namespace_stack_.pop_back();
+    }
+    for (size_t i = chain.size(); i > 1; --i) {
+        chain[i - 2]->span = SourceSpan::merge(chain[i - 2]->span, previous().span);
+        chain[i - 2]->namespaces.push_back(std::move(chain[i - 1]));
+    }
+    chain[0]->span = SourceSpan::merge(chain[0]->span, previous().span);
+    target.namespaces.push_back(std::move(chain[0]));
+}
+
+void Parser::parse_container_item(DeclContainer target, bool is_extern_c) {
     if (match(TokenKind::Semicolon)) {
+        return;
+    }
+    if (!is_extern_c && check(TokenKind::KwNamespace)) {
+        parse_namespace_into(target);
         return;
     }
     if (!is_extern_c && check(TokenKind::KwTypedef)) {
         auto al = parse_typedef_decl();
         if (al.has_value()) {
-            tu.aliases.push_back(std::move(*al));
+            target.aliases.push_back(std::move(*al));
         } else {
             synchronize_top_level();
         }
         return;
     }
     if (!is_extern_c && check(TokenKind::KwUsing)) {
-        auto al = parse_using_alias_decl();
-        if (al.has_value()) {
-            tu.aliases.push_back(std::move(*al));
+        if (peek(1).kind == TokenKind::KwNamespace) {
+            auto ud = parse_using_namespace();
+            if (ud.has_value()) {
+                target.using_directives.push_back(std::move(*ud));
+            } else {
+                synchronize_top_level();
+            }
         } else {
-            synchronize_top_level();
+            auto al = parse_using_alias_decl();
+            if (al.has_value()) {
+                target.aliases.push_back(std::move(*al));
+            } else {
+                synchronize_top_level();
+            }
         }
         return;
     }
@@ -509,19 +643,19 @@ void Parser::parse_top_level_into(TranslationUnit& tu, bool is_extern_c) {
         }
         if (match(TokenKind::LBrace)) {
             while (!at_end() && !check(TokenKind::RBrace)) {
-                parse_top_level_into(tu, true);
+                parse_container_item(target, true);
             }
             expect(TokenKind::RBrace, "expected '}' to close extern \"C\" block");
             return;
         }
-        parse_func_or_global_into(tu, true);
+        parse_func_or_global_into(target, true);
         return;
     }
 
-    parse_func_or_global_into(tu, is_extern_c);
+    parse_func_or_global_into(target, is_extern_c);
 }
 
-void Parser::parse_func_or_global_into(TranslationUnit& tu, bool is_extern_c) {
+void Parser::parse_func_or_global_into(DeclContainer target, bool is_extern_c) {
     SourceSpan start_span = peek().span;
     auto base_type = parse_base_type();
     if (!base_type) {
@@ -542,14 +676,14 @@ void Parser::parse_func_or_global_into(TranslationUnit& tu, bool is_extern_c) {
         auto fn = parse_function_rest(start_span, std::move(first_type), name_tok.lexeme,
                                       is_extern_c);
         if (fn) {
-            tu.functions.push_back(std::move(fn));
+            fn->namespace_path = namespace_stack_;
+            target.functions.push_back(std::move(fn));
         } else {
             synchronize_top_level();
         }
         return;
     }
 
-    // Global variable declaration(s)
     bool first = true;
     while (true) {
         std::unique_ptr<TypeExpr> decl_type;
@@ -592,7 +726,8 @@ void Parser::parse_func_or_global_into(TranslationUnit& tu, bool is_extern_c) {
         gv->name = std::move(gname);
         gv->init = std::move(init);
         gv->is_extern_c = is_extern_c;
-        tu.globals.push_back(std::move(gv));
+        gv->namespace_path = namespace_stack_;
+        target.globals.push_back(std::move(gv));
 
         if (!match(TokenKind::Comma)) {
             break;
@@ -636,8 +771,16 @@ std::unique_ptr<FunctionDecl> Parser::parse_function_rest(
                 if (!ptype) {
                     return nullptr;
                 }
+                std::unique_ptr<Expr> def_val;
+                if (match(TokenKind::Assign)) {
+                    def_val = parse_assignment_expr();
+                    if (!def_val) {
+                        return nullptr;
+                    }
+                    pend = def_val->span;
+                }
                 params.push_back(ParamDecl{SourceSpan::merge(pstart, pend), std::move(ptype),
-                                           std::move(pname), nullptr});
+                                           std::move(pname), std::move(def_val), nullptr});
                 if (!match(TokenKind::Comma)) {
                     break;
                 }
@@ -706,6 +849,11 @@ std::unique_ptr<Stmt> Parser::parse_stmt() {
     }
     if (check(TokenKind::KwUsing)) {
         SourceSpan sp = peek().span;
+        if (peek(1).kind == TokenKind::KwNamespace) {
+            auto ud = parse_using_namespace();
+            if (!ud.has_value()) return nullptr;
+            return std::make_unique<UsingNamespaceStmt>(sp, std::move(*ud));
+        }
         auto al = parse_using_alias_decl();
         if (!al.has_value()) return nullptr;
         return std::make_unique<TypeAliasStmt>(sp, std::move(*al));
@@ -1201,8 +1349,21 @@ std::unique_ptr<Expr> Parser::parse_primary_expr() {
                                           CastExpr::Kind::StaticCast, std::move(target),
                                           std::move(op));
     }
-    if (match(TokenKind::Identifier)) {
-        return std::make_unique<IdentifierExpr>(tok.span, tok.lexeme);
+    if (check(TokenKind::Identifier) || check(TokenKind::ColonColon)) {
+        SourceSpan start_sp = tok.span;
+        bool is_global = match(TokenKind::ColonColon);
+        std::vector<std::string> ns_parts;
+        while (check(TokenKind::Identifier) && peek(1).kind == TokenKind::ColonColon) {
+            ns_parts.push_back(advance().lexeme);
+            advance();  // '::'
+        }
+        if (check(TokenKind::Identifier)) {
+            Token id = advance();
+            return std::make_unique<IdentifierExpr>(SourceSpan::merge(start_sp, id.span), id.lexeme,
+                                                    std::move(ns_parts), is_global);
+        }
+        diags_.error(peek().span, "expected identifier after '::'");
+        return nullptr;
     }
     if (match(TokenKind::LParen)) {
         auto inner = parse_expr();
