@@ -1,0 +1,59 @@
+#pragma once
+
+#include "ast/ast.hpp"
+#include "common/diagnostics.hpp"
+#include "lex/token.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace cppc {
+
+class Parser {
+public:
+    Parser(std::vector<Token> tokens, DiagnosticEngine& diags);
+
+    std::unique_ptr<TranslationUnit> parse_translation_unit();
+
+private:
+    const Token& peek(size_t offset = 0) const;
+    const Token& previous() const;
+    bool check(TokenKind kind) const;
+    bool at_end() const;
+    const Token& advance();
+    bool match(TokenKind kind);
+    bool expect(TokenKind kind, const std::string& msg);
+
+    size_t save() const { return pos_; }
+    void restore(size_t saved) { pos_ = saved; }
+
+    void synchronize_top_level();
+    void synchronize_stmt();
+
+    bool starts_type() const;
+    std::unique_ptr<TypeExpr> parse_type();
+    void parse_top_level_into(TranslationUnit& tu, bool is_extern_c);
+    std::unique_ptr<FunctionDecl> parse_function_decl(bool is_extern_c);
+
+    std::unique_ptr<BlockStmt> parse_block();
+    std::unique_ptr<Stmt> parse_stmt();
+    std::unique_ptr<Stmt> parse_var_decl_stmt(bool expect_semicolon);
+    std::unique_ptr<Stmt> parse_if_stmt();
+    std::unique_ptr<Stmt> parse_while_stmt();
+    std::unique_ptr<Stmt> parse_do_while_stmt();
+    std::unique_ptr<Stmt> parse_for_stmt();
+    std::unique_ptr<Stmt> parse_return_stmt();
+
+    // Expressions (Pratt / precedence climbing)
+    std::unique_ptr<Expr> parse_expr(int min_prec = 0);
+    std::unique_ptr<Expr> parse_assignment_expr();
+    std::unique_ptr<Expr> parse_unary_expr();
+    std::unique_ptr<Expr> parse_postfix_expr();
+    std::unique_ptr<Expr> parse_primary_expr();
+
+    std::vector<Token> tokens_;
+    DiagnosticEngine& diags_;
+    size_t pos_ = 0;
+};
+
+}  // namespace cppc
