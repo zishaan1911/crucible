@@ -59,7 +59,8 @@ private:
         SourceSpan start_span, std::unique_ptr<TypeExpr> ret_type, std::string name,
         bool is_extern_c, bool allow_const_qualifier = false);
     std::unique_ptr<FunctionDecl> parse_ctor_or_dtor(const std::string& struct_name,
-                                                     bool is_dtor, AccessSpecifier access);
+                                                     bool is_dtor, AccessSpecifier access,
+                                                     bool is_virtual = false);
     std::string parse_operator_name();
     void register_alias_name(const std::string& name);
 
