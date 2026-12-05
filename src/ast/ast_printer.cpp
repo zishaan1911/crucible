@@ -70,6 +70,16 @@ void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
         printer.print_type(al.target_type.get());
         os << "\n";
     }
+    for (const auto& ud : tu.using_directives) {
+        printer.indent();
+        os << "UsingNamespace ";
+        if (ud.is_global_qualified) os << "::";
+        for (size_t i = 0; i < ud.ns_parts.size(); ++i) {
+            if (i > 0) os << "::";
+            os << ud.ns_parts[i];
+        }
+        os << "\n";
+    }
     for (const auto& gv : tu.globals) {
         printer.indent();
         os << "GlobalVarDecl " << (gv->is_extern_c ? "extern \"C\" " : "");
@@ -80,6 +90,9 @@ void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
             printer.print_expr(*gv->init);
             printer.depth_ = 1;
         }
+    }
+    for (const auto& ns : tu.namespaces) {
+        printer.print_namespace(*ns);
     }
     for (const auto& fn : tu.functions) {
         printer.print_function(*fn);
@@ -122,6 +135,10 @@ void ASTPrinter::print_type(const TypeExpr* t) {
         return;
     }
     if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
+        if (n->is_global_qualified) os_ << "::";
+        for (const auto& p : n->ns_parts) {
+            os_ << p << "::";
+        }
         os_ << n->name;
         return;
     }
@@ -148,6 +165,41 @@ void ASTPrinter::print_type(const TypeExpr* t) {
         return;
     }
     os_ << "<type>";
+}
+
+void ASTPrinter::print_namespace(const NamespaceDecl& ns) {
+    indent();
+    os_ << "NamespaceDecl " << ns.name << "\n";
+    ++depth_;
+    for (const auto& al : ns.aliases) {
+        indent();
+        os_ << "TypeAlias " << al.name << " = ";
+        print_type(al.target_type.get());
+        os_ << "\n";
+    }
+    for (const auto& ud : ns.using_directives) {
+        indent();
+        os_ << "UsingNamespace ";
+        if (ud.is_global_qualified) os_ << "::";
+        for (size_t i = 0; i < ud.ns_parts.size(); ++i) {
+            if (i > 0) os_ << "::";
+            os_ << ud.ns_parts[i];
+        }
+        os_ << "\n";
+    }
+    for (const auto& gv : ns.globals) {
+        indent();
+        os_ << "GlobalVarDecl ";
+        print_type(gv->type.get());
+        os_ << " " << gv->name << "\n";
+    }
+    for (const auto& sub : ns.namespaces) {
+        print_namespace(*sub);
+    }
+    for (const auto& fn : ns.functions) {
+        print_function(*fn);
+    }
+    --depth_;
 }
 
 void ASTPrinter::print_function(const FunctionDecl& fn) {
@@ -204,6 +256,14 @@ void ASTPrinter::print_stmt(const Stmt& s) {
     } else if (auto* al = dynamic_cast<const TypeAliasStmt*>(&s)) {
         os_ << "TypeAliasStmt " << al->alias.name << " = ";
         print_type(al->alias.target_type.get());
+        os_ << "\n";
+    } else if (auto* us = dynamic_cast<const UsingNamespaceStmt*>(&s)) {
+        os_ << "UsingNamespaceStmt ";
+        if (us->directive.is_global_qualified) os_ << "::";
+        for (size_t i = 0; i < us->directive.ns_parts.size(); ++i) {
+            if (i > 0) os_ << "::";
+            os_ << us->directive.ns_parts[i];
+        }
         os_ << "\n";
     } else if (auto* e = dynamic_cast<const ExprStmt*>(&s)) {
         os_ << "ExprStmt\n";
@@ -285,7 +345,12 @@ void ASTPrinter::print_expr(const Expr& e) {
     } else if (dynamic_cast<const NullptrExpr*>(&e)) {
         os_ << "Nullptr\n";
     } else if (auto* id = dynamic_cast<const IdentifierExpr*>(&e)) {
-        os_ << "Identifier " << id->name << "\n";
+        os_ << "Identifier ";
+        if (id->is_global_qualified) os_ << "::";
+        for (const auto& p : id->ns_parts) {
+            os_ << p << "::";
+        }
+        os_ << id->name << "\n";
     } else if (auto* u = dynamic_cast<const UnaryExpr*>(&e)) {
         os_ << "UnaryExpr " << unary_op_str(u->op) << "\n";
         ++depth_;
