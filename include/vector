@@ -1,0 +1,94 @@
+#pragma once
+
+#include <cstdint>
+
+namespace std {
+
+template <typename T>
+class vector {
+private:
+    T* data_;
+    size_t size_;
+    size_t cap_;
+
+    void grow(size_t min_cap) {
+        size_t new_cap = cap_ == 0 ? 4 : cap_ * 2;
+        if (new_cap < min_cap) {
+            new_cap = min_cap;
+        }
+        T* new_data = new T[new_cap];
+        for (size_t i = 0; i < size_; ++i) {
+            new_data[i] = data_[i];
+        }
+        delete[] data_;
+        data_ = new_data;
+        cap_ = new_cap;
+    }
+
+public:
+    vector() : data_(nullptr), size_(0), cap_(0) {}
+
+    vector(const vector& other) : data_(nullptr), size_(other.size_), cap_(other.size_) {
+        if (cap_ > 0) {
+            data_ = new T[cap_];
+            for (size_t i = 0; i < size_; ++i) {
+                data_[i] = other.data_[i];
+            }
+        }
+    }
+
+    vector& operator=(const vector& other) {
+        if (this == &other) {
+            return *this;
+        }
+        delete[] data_;
+        data_ = nullptr;
+        size_ = other.size_;
+        cap_ = other.size_;
+        if (cap_ > 0) {
+            data_ = new T[cap_];
+            for (size_t i = 0; i < size_; ++i) {
+                data_[i] = other.data_[i];
+            }
+        }
+        return *this;
+    }
+
+    ~vector() { delete[] data_; }
+
+    void reserve(size_t new_cap) {
+        if (new_cap > cap_) {
+            grow(new_cap);
+        }
+    }
+
+    void push_back(const T& val) {
+        if (size_ == cap_) {
+            grow(cap_ + 1);
+        }
+        data_[size_] = val;
+        ++size_;
+    }
+
+    void pop_back() {
+        if (size_ > 0) {
+            --size_;
+        }
+    }
+
+    T& operator[](size_t i) { return data_[i]; }
+    const T& operator[](size_t i) const { return data_[i]; }
+
+    T& back() { return data_[size_ - 1]; }
+    const T& back() const { return data_[size_ - 1]; }
+
+    size_t size() const { return size_; }
+    size_t capacity() const { return cap_; }
+    bool empty() const { return size_ == 0; }
+    void clear() { size_ = 0; }
+
+    T* data() { return data_; }
+    const T* data() const { return data_; }
+};
+
+}  // namespace std
