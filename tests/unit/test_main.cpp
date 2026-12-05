@@ -1,0 +1,187 @@
+#include "test_framework.hpp"
+
+#include "ast/ast_printer.hpp"
+#include "common/diagnostics.hpp"
+#include "common/source_manager.hpp"
+#include "ir/ir_builder.hpp"
+#include "ir/ir_printer.hpp"
+#include "ir/ir_verifier.hpp"
+#include "lex/lexer.hpp"
+#include "parse/parser.hpp"
+#include "sema/sema.hpp"
+
+#include <sstream>
+
+using namespace cppc;
+
+CPPC_TEST(source_manager_line_col) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file("test.cpp", "int main() {\r\n  return 42;\r\n}\r\n");
+    LineCol lc1 = sm.get_line_col(id, 0);
+    CPPC_ASSERT_EQ(lc1.line, 1u);
+    CPPC_ASSERT_EQ(lc1.col, 1u);
+
+    // Line 2 starts after "int main() {\n" -> 13 chars
+    LineCol lc2 = sm.get_line_col(id, 15);
+    CPPC_ASSERT_EQ(lc2.line, 2u);
+    CPPC_ASSERT_EQ(lc2.col, 3u);
+    CPPC_ASSERT_EQ(sm.get_line_text(id, 2), std::string("  return 42;"));
+}
+
+CPPC_TEST(diagnostics_formatting) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file("bad.cpp", "int x = foo + 1;\n");
+    DiagnosticEngine diags(sm);
+    diags.error(SourceSpan{id, 8, 11}, "use of undeclared identifier 'foo'");
+    CPPC_ASSERT(diags.has_errors());
+    CPPC_ASSERT_EQ(diags.error_count(), 1u);
+
+    std::ostringstream os;
+    diags.print_all(os);
+    std::string out = os.str();
+    CPPC_ASSERT(out.find("bad.cpp:1:9: error: use of undeclared identifier 'foo'") != std::string::npos);
+    CPPC_ASSERT(out.find("^~~") != std::string::npos);
+}
+
+CPPC_TEST(lexer_tokens_and_literals) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file(
+        "lex.cpp",
+        "// comment\n"
+        "int a = 0x2A + 0b1010 + 1'000; /* block */ bool b = true;\n"
+        "a <<= 2; a != b; a <=> b;\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    auto toks = lex.tokenize_all();
+    CPPC_ASSERT(!diags.has_errors());
+    CPPC_ASSERT_EQ(static_cast<int>(toks[0].kind), static_cast<int>(TokenKind::KwInt));
+    CPPC_ASSERT_EQ(toks[1].lexeme, std::string("a"));
+    CPPC_ASSERT_EQ(toks[3].int_value, 42ull);
+    CPPC_ASSERT_EQ(toks[5].int_value, 10ull);
+    CPPC_ASSERT_EQ(toks[7].int_value, 1000ull);
+    CPPC_ASSERT_EQ(static_cast<int>(toks[9].kind), static_cast<int>(TokenKind::KwBool));
+    CPPC_ASSERT_EQ(static_cast<int>(toks[12].kind), static_cast<int>(TokenKind::KwTrue));
+    CPPC_ASSERT_EQ(static_cast<int>(toks[15].kind), static_cast<int>(TokenKind::LessLessEq));
+    CPPC_ASSERT_EQ(static_cast<int>(toks[19].kind), static_cast<int>(TokenKind::BangEq));
+    CPPC_ASSERT_EQ(static_cast<int>(toks[23].kind), static_cast<int>(TokenKind::Spaceship));
+}
+
+CPPC_TEST(parser_precedence_and_control_flow) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file("p.cpp",
+                                      "int foo(int a, int b) {\n"
+                                      "  int x = 1 + 2 * 3;\n"
+                                      "  if (x > 5) return a ? b : 0;\n"
+                                      "  else return -x;\n"
+                                      "}\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    CPPC_ASSERT(!diags.has_errors());
+    CPPC_ASSERT_EQ(tu->functions.size(), 1u);
+    std::string ast_dump = ASTPrinter::to_string(*tu);
+    CPPC_ASSERT(ast_dump.find("FunctionDecl int foo") != std::string::npos);
+    CPPC_ASSERT(ast_dump.find("TernaryExpr") != std::string::npos);
+}
+
+CPPC_TEST(sema_positive_and_negative) {
+    // Positive forward decl + recursion
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file("ok.cpp",
+                                          "int bar(int x);\n"
+                                          "int main() { return bar(3); }\n"
+                                          "int bar(int x) { return x + 1; }\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(sema.analyze(*tu));
+        CPPC_ASSERT(!diags.has_errors());
+    }
+
+    // Negative: undeclared variable, break outside loop, wrong arg count, non-lvalue assign
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file("bad.cpp",
+                                          "int f(int a) { return a; }\n"
+                                          "int main() {\n"
+                                          "  break;\n"
+                                          "  1 = 2;\n"
+                                          "  f(1, 2);\n"
+                                          "  return nope;\n"
+                                          "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT(diags.error_count() >= 4u);
+    }
+}
+
+CPPC_TEST(ir_builder_and_verifier) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file("ir.cpp",
+                                      "int fib(int n) {\n"
+                                      "  if (n <= 1) return n;\n"
+                                      "  return fib(n - 1) + fib(n - 2);\n"
+                                      "}\n"
+                                      "int main() { return fib(6); }\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    TypeArena types;
+    Sema sema(types, diags);
+    CPPC_ASSERT(sema.analyze(*tu));
+
+    IRBuilder builder;
+    IRModule mod = builder.build(*tu);
+    std::string err;
+    CPPC_ASSERT(IRVerifier::verify(mod, &err));
+    std::string ir_text = IRPrinter::to_string(mod);
+    CPPC_ASSERT(ir_text.find("define i32 @_Z3fib") != std::string::npos);
+    CPPC_ASSERT(ir_text.find("define i32 @main") != std::string::npos);
+}
+
+CPPC_TEST(ir_verifier_rejects_malformed_ir) {
+    // Missing terminator
+    {
+        IRFunction fn;
+        fn.name = "bad1";
+        fn.return_type = IRType::I32;
+        fn.add_block("entry");
+        Instruction add;
+        add.op = Opcode::Add;
+        add.type = IRType::I32;
+        add.dst_vreg = static_cast<int32_t>(fn.new_vreg());
+        add.operands = {Operand::const_int(1), Operand::const_int(2)};
+        fn.blocks[0].insts.push_back(add);
+        std::string err;
+        CPPC_ASSERT(!IRVerifier::verify_function(fn, &err));
+    }
+    // Undefined vreg
+    {
+        IRFunction fn;
+        fn.name = "bad2";
+        fn.return_type = IRType::I32;
+        fn.add_block("entry");
+        Instruction ret;
+        ret.op = Opcode::Ret;
+        ret.type = IRType::Void;
+        ret.operands = {Operand::vreg(99, IRType::I32)};
+        fn.blocks[0].insts.push_back(ret);
+        std::string err;
+        CPPC_ASSERT(!IRVerifier::verify_function(fn, &err));
+    }
+}
+
+int main() {
+    return cppc_test::run_all_tests();
+}
