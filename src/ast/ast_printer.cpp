@@ -16,6 +16,8 @@ const char* unary_op_str(UnaryOp op) {
         case UnaryOp::PreDec: return "--(pre)";
         case UnaryOp::PostInc: return "(post)++";
         case UnaryOp::PostDec: return "(post)--";
+        case UnaryOp::AddrOf: return "&";
+        case UnaryOp::Deref: return "*";
     }
     return "?";
 }
@@ -62,6 +64,12 @@ void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
     ASTPrinter printer(os);
     os << "TranslationUnit\n";
     printer.depth_ = 1;
+    for (const auto& al : tu.aliases) {
+        printer.indent();
+        os_ << "TypeAlias " << al.name << " = ";
+        printer.print_type(al.target_type.get());
+        os_ << "\n";
+    }
     for (const auto& fn : tu.functions) {
         printer.print_function(*fn);
     }
@@ -88,12 +96,44 @@ void ASTPrinter::print_type(const TypeExpr* t) {
         switch (b->kind) {
             case BuiltinTypeExpr::Kind::Void: os_ << "void"; break;
             case BuiltinTypeExpr::Kind::Bool: os_ << "bool"; break;
+            case BuiltinTypeExpr::Kind::Char: os_ << "char"; break;
+            case BuiltinTypeExpr::Kind::UChar: os_ << "unsigned char"; break;
+            case BuiltinTypeExpr::Kind::Short: os_ << "short"; break;
+            case BuiltinTypeExpr::Kind::UShort: os_ << "unsigned short"; break;
             case BuiltinTypeExpr::Kind::Int: os_ << "int"; break;
+            case BuiltinTypeExpr::Kind::UInt: os_ << "unsigned int"; break;
+            case BuiltinTypeExpr::Kind::Long: os_ << "long"; break;
+            case BuiltinTypeExpr::Kind::ULong: os_ << "unsigned long"; break;
+            case BuiltinTypeExpr::Kind::LongLong: os_ << "long long"; break;
+            case BuiltinTypeExpr::Kind::ULongLong: os_ << "unsigned long long"; break;
+            case BuiltinTypeExpr::Kind::Double: os_ << "double"; break;
         }
         return;
     }
     if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
         os_ << n->name;
+        return;
+    }
+    if (auto* q = dynamic_cast<const QualTypeExpr*>(t)) {
+        if (q->is_const) os_ << "const ";
+        print_type(q->inner.get());
+        return;
+    }
+    if (auto* p = dynamic_cast<const PointerTypeExpr*>(t)) {
+        print_type(p->pointee.get());
+        os_ << "*";
+        return;
+    }
+    if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(t)) {
+        print_type(r->pointee.get());
+        os_ << "&";
+        return;
+    }
+    if (auto* a = dynamic_cast<const ArrayTypeExpr*>(t)) {
+        print_type(a->element.get());
+        os_ << "[";
+        if (a->size.has_value()) os_ << *a->size;
+        os_ << "]";
         return;
     }
     os_ << "<type>";
@@ -132,13 +172,13 @@ void ASTPrinter::print_stmt(const Stmt& s) {
         }
         --depth_;
     } else if (auto* v = dynamic_cast<const VarDeclStmt*>(&s)) {
-        os_ << "VarDeclStmt ";
-        print_type(v->type.get());
-        os_ << "\n";
+        os_ << "VarDeclStmt\n";
         ++depth_;
         for (const auto& item : v->items) {
             indent();
-            os_ << "Var " << item.name << "\n";
+            os_ << "Var ";
+            print_type(item.type.get());
+            os_ << " " << item.name << "\n";
             if (item.init) {
                 ++depth_;
                 print_expr(*item.init);
@@ -146,6 +186,10 @@ void ASTPrinter::print_stmt(const Stmt& s) {
             }
         }
         --depth_;
+    } else if (auto* al = dynamic_cast<const TypeAliasStmt*>(&s)) {
+        os_ << "TypeAliasStmt " << al->alias.name << " = ";
+        print_type(al->alias.target_type.get());
+        os_ << "\n";
     } else if (auto* e = dynamic_cast<const ExprStmt*>(&s)) {
         os_ << "ExprStmt\n";
         if (e->expr) {
@@ -202,8 +246,14 @@ void ASTPrinter::print_expr(const Expr& e) {
     indent();
     if (auto* il = dynamic_cast<const IntLiteralExpr*>(&e)) {
         os_ << "IntLiteral " << il->value << "\n";
+    } else if (auto* fl = dynamic_cast<const FloatLiteralExpr*>(&e)) {
+        os_ << "FloatLiteral " << fl->value << "\n";
+    } else if (auto* cl = dynamic_cast<const CharLiteralExpr*>(&e)) {
+        os_ << "CharLiteral " << static_cast<int>(cl->value) << "\n";
     } else if (auto* bl = dynamic_cast<const BoolLiteralExpr*>(&e)) {
         os_ << "BoolLiteral " << (bl->value ? "true" : "false") << "\n";
+    } else if (dynamic_cast<const NullptrExpr*>(&e)) {
+        os_ << "Nullptr\n";
     } else if (auto* id = dynamic_cast<const IdentifierExpr*>(&e)) {
         os_ << "Identifier " << id->name << "\n";
     } else if (auto* u = dynamic_cast<const UnaryExpr*>(&e)) {
@@ -229,6 +279,38 @@ void ASTPrinter::print_expr(const Expr& e) {
         ++depth_;
         for (const auto& arg : c->args) {
             print_expr(*arg);
+        }
+        --depth_;
+    } else if (auto* s = dynamic_cast<const SubscriptExpr*>(&e)) {
+        os_ << "SubscriptExpr\n";
+        ++depth_;
+        print_expr(*s->base);
+        print_expr(*s->index);
+        --depth_;
+    } else if (auto* cs = dynamic_cast<const CastExpr*>(&e)) {
+        os_ << "CastExpr ";
+        print_type(cs->target_type.get());
+        os_ << "\n";
+        ++depth_;
+        print_expr(*cs->operand);
+        --depth_;
+    } else if (auto* sz = dynamic_cast<const SizeofExpr*>(&e)) {
+        os_ << "SizeofExpr";
+        if (sz->type_arg) {
+            os_ << " ";
+            print_type(sz->type_arg.get());
+            os_ << "\n";
+        } else {
+            os_ << "\n";
+            ++depth_;
+            if (sz->expr_arg) print_expr(*sz->expr_arg);
+            --depth_;
+        }
+    } else if (auto* ilist = dynamic_cast<const InitListExpr*>(&e)) {
+        os_ << "InitListExpr\n";
+        ++depth_;
+        for (const auto& el : ilist->elements) {
+            print_expr(*el);
         }
         --depth_;
     } else {
