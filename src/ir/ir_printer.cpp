@@ -1,0 +1,163 @@
+#include "ir/ir_printer.hpp"
+
+#include <sstream>
+
+namespace cppc {
+
+namespace {
+
+const char* opcode_name(Opcode op) {
+    switch (op) {
+        case Opcode::Alloca: return "alloca";
+        case Opcode::Load: return "load";
+        case Opcode::Store: return "store";
+        case Opcode::Add: return "add";
+        case Opcode::Sub: return "sub";
+        case Opcode::Mul: return "mul";
+        case Opcode::SDiv: return "sdiv";
+        case Opcode::SRem: return "srem";
+        case Opcode::And: return "and";
+        case Opcode::Or: return "or";
+        case Opcode::Xor: return "xor";
+        case Opcode::Shl: return "shl";
+        case Opcode::AShr: return "ashr";
+        case Opcode::Neg: return "neg";
+        case Opcode::BitNot: return "bitnot";
+        case Opcode::ICmpEq: return "icmp eq";
+        case Opcode::ICmpNe: return "icmp ne";
+        case Opcode::ICmpSLt: return "icmp slt";
+        case Opcode::ICmpSLe: return "icmp sle";
+        case Opcode::ICmpSGt: return "icmp sgt";
+        case Opcode::ICmpSGe: return "icmp sge";
+        case Opcode::ZExt: return "zext";
+        case Opcode::SExt: return "sext";
+        case Opcode::Trunc: return "trunc";
+        case Opcode::IntToBool: return "int_to_bool";
+        case Opcode::Call: return "call";
+        case Opcode::Br: return "br";
+        case Opcode::CondBr: return "cond_br";
+        case Opcode::Ret: return "ret";
+    }
+    return "?";
+}
+
+void print_operand(const Operand& op, std::ostream& os) {
+    switch (op.kind) {
+        case Operand::Kind::None:
+            os << "<none>";
+            break;
+        case Operand::Kind::VReg:
+            os << ir_type_name(op.type) << " %v" << op.vreg_id;
+            break;
+        case Operand::Kind::ConstInt:
+            os << ir_type_name(op.type) << " " << op.int_val;
+            break;
+        case Operand::Kind::ConstBool:
+            os << "i1 " << (op.bool_val ? "true" : "false");
+            break;
+    }
+}
+
+void print_inst(const Instruction& inst, const IRFunction& fn, std::ostream& os) {
+    os << "  ";
+    if (inst.dst_vreg >= 0) {
+        os << "%v" << inst.dst_vreg << " = ";
+    }
+    os << opcode_name(inst.op);
+
+    switch (inst.op) {
+        case Opcode::Alloca:
+            os << " " << ir_type_name(inst.type) << ", size " << inst.alloc_size << ", align "
+               << inst.alloc_align;
+            break;
+        case Opcode::Load:
+            os << " " << ir_type_name(inst.type) << ", ";
+            if (!inst.operands.empty()) print_operand(inst.operands[0], os);
+            break;
+        case Opcode::Store:
+            os << " ";
+            if (inst.operands.size() >= 2) {
+                print_operand(inst.operands[1], os);
+                os << ", ";
+                print_operand(inst.operands[0], os);
+            }
+            break;
+        case Opcode::Call:
+            os << " " << ir_type_name(inst.type) << " @" << inst.callee_name << "(";
+            for (size_t i = 0; i < inst.operands.size(); ++i) {
+                if (i > 0) os << ", ";
+                print_operand(inst.operands[i], os);
+            }
+            os << ")";
+            break;
+        case Opcode::Br:
+            os << " %" << fn.blocks[inst.target_true].label;
+            break;
+        case Opcode::CondBr:
+            os << " ";
+            if (!inst.operands.empty()) print_operand(inst.operands[0], os);
+            os << ", %" << fn.blocks[inst.target_true].label << ", %"
+               << fn.blocks[inst.target_false].label;
+            break;
+        case Opcode::Ret:
+            if (!inst.operands.empty()) {
+                os << " ";
+                print_operand(inst.operands[0], os);
+            } else {
+                os << " void";
+            }
+            break;
+        default:
+            for (size_t i = 0; i < inst.operands.size(); ++i) {
+                os << (i == 0 ? " " : ", ");
+                print_operand(inst.operands[i], os);
+            }
+            if (inst.op == Opcode::ZExt || inst.op == Opcode::SExt || inst.op == Opcode::Trunc) {
+                os << " to " << ir_type_name(inst.type);
+            }
+            break;
+    }
+    os << "\n";
+}
+
+}  // namespace
+
+void IRPrinter::print(const IRModule& mod, std::ostream& os) {
+    for (size_t i = 0; i < mod.functions.size(); ++i) {
+        if (i > 0) os << "\n";
+        print_function(mod.functions[i], os);
+    }
+}
+
+void IRPrinter::print_function(const IRFunction& fn, std::ostream& os) {
+    os << (fn.is_declaration ? "declare " : "define ") << ir_type_name(fn.return_type) << " @"
+       << fn.name << "(";
+    for (size_t i = 0; i < fn.params.size(); ++i) {
+        if (i > 0) os << ", ";
+        os << ir_type_name(fn.params[i].type) << " %v" << fn.params[i].vreg_id;
+        if (!fn.params[i].name.empty()) {
+            os << " (" << fn.params[i].name << ")";
+        }
+    }
+    os << ")";
+    if (fn.is_declaration) {
+        os << "\n";
+        return;
+    }
+    os << " {\n";
+    for (const auto& bb : fn.blocks) {
+        os << bb.label << ":\n";
+        for (const auto& inst : bb.insts) {
+            print_inst(inst, fn, os);
+        }
+    }
+    os << "}\n";
+}
+
+std::string IRPrinter::to_string(const IRModule& mod) {
+    std::ostringstream ss;
+    print(mod, ss);
+    return ss.str();
+}
+
+}  // namespace cppc
