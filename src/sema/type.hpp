@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cppc {
@@ -239,7 +240,30 @@ public:
     const std::vector<FunctionDecl*>& ctors() const { return ctors_; }
     FunctionDecl* destructor() const { return dtor_; }
     void set_destructor(FunctionDecl* d) { dtor_ = d; }
+    FunctionDecl* effective_destructor() const;
 
+    const StructType* base() const { return base_; }
+    void set_base(const StructType* b, Access acc) {
+        base_ = b;
+        base_access_ = acc;
+    }
+    Access base_access() const { return base_access_; }
+    bool is_derived_from(const StructType* potential_base) const;
+
+    bool has_vptr() const { return has_vptr_; }
+    void set_has_vptr(bool v) { has_vptr_ = v; }
+    uint32_t vptr_offset() const { return vptr_offset_; }
+    bool is_abstract() const { return is_abstract_; }
+    void set_abstract(bool a) { is_abstract_ = a; }
+
+    std::vector<FunctionDecl*>& vtable() { return vtable_; }
+    const std::vector<FunctionDecl*>& vtable() const { return vtable_; }
+    const std::string& vtable_symbol() const { return vtable_symbol_; }
+    void set_vtable_symbol(std::string s) { vtable_symbol_ = std::move(s); }
+
+    const FieldInfo* find_own_field(const std::string& fname) const;
+    std::pair<const FieldInfo*, const StructType*> find_field_with_owner(
+        const std::string& fname) const;
     const FieldInfo* find_field(const std::string& fname) const;
     void compute_layout();
 
@@ -250,10 +274,17 @@ private:
     bool is_complete_ = false;
     uint32_t size_ = 1;
     uint32_t align_ = 1;
+    const StructType* base_ = nullptr;
+    Access base_access_ = Access::Public;
+    bool has_vptr_ = false;
+    uint32_t vptr_offset_ = 0;
+    bool is_abstract_ = false;
     std::vector<FieldInfo> fields_;
     std::vector<FunctionDecl*> methods_;
     std::vector<FunctionDecl*> ctors_;
     FunctionDecl* dtor_ = nullptr;
+    std::vector<FunctionDecl*> vtable_;
+    std::string vtable_symbol_;
 };
 
 class TypeArena {
