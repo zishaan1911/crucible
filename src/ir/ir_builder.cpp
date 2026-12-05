@@ -708,20 +708,15 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
                 if (auto* sub_st = dynamic_cast<const StructType*>(fi.type->unqualified())) {
                     if (mi->resolved_ctor) {
                         lower_ctor_call(mi->resolved_ctor, sub_st, fptr, mi->args);
-                    } else if (!sub_st->ctors().empty()) {
-                        FunctionDecl* chosen = nullptr;
-                        for (FunctionDecl* c : sub_st->ctors()) {
-                            const auto* cft = dynamic_cast<const FunctionType*>(c->resolved_type);
-                            if (cft && cft->params().size() >= mi->args.size()) {
-                                chosen = c;
-                                break;
-                            }
-                        }
-                        if (chosen) {
-                            lower_ctor_call(chosen, sub_st, fptr, mi->args);
-                        }
                     } else if (mi->args.size() == 1) {
                         lower_struct_expr(*mi->args[0], fptr);
+                    } else if (mi->args.empty()) {
+                        if (const FunctionDecl* dc = find_default_ctor(sub_st)) {
+                            std::vector<std::unique_ptr<Expr>> none;
+                            lower_ctor_call(dc, sub_st, fptr, none);
+                        } else {
+                            emit_default_init_struct(sub_st, fptr, true);
+                        }
                     }
                 } else if (!mi->args.empty()) {
                     Operand val = coerce_to(lower_expr(*mi->args[0]),
@@ -731,6 +726,14 @@ void IRBuilder::build_function(const FunctionDecl& fn_decl) {
                     st.type = IRType::Void;
                     st.operands.push_back(fptr);
                     st.operands.push_back(val);
+                    emit(std::move(st));
+                } else if (fi.type->unqualified()->is_scalar()) {
+                    IRType ft = map_type(fi.type);
+                    Instruction st;
+                    st.op = Opcode::Store;
+                    st.type = IRType::Void;
+                    st.operands.push_back(fptr);
+                    st.operands.push_back(zero_const(ft));
                     emit(std::move(st));
                 }
             } else if (auto* sub_st = dynamic_cast<const StructType*>(fi.type->unqualified())) {
@@ -1265,8 +1268,6 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
                     } else if (auto* ilist = dynamic_cast<const InitListExpr*>(item.init.get())) {
                         lower_ctor_call(item.resolved_ctor, st, dst, ilist->elements);
                     } else if (item.init) {
-                        std::vector<std::unique_ptr<Expr>> one;
-                        // Directly lower converting argument via lower_call_args-style call
                         const auto* ft =
                             dynamic_cast<const FunctionType*>(item.resolved_ctor->resolved_type);
                         Instruction call;
@@ -1274,9 +1275,8 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
                         call.type = IRType::Void;
                         call.callee_name = item.resolved_ctor->mangled_name;
                         call.operands.push_back(dst);
-                        Operand av = coerce_to(lower_expr(*item.init), item.init->resolved_type,
-                                               ft->params()[0]);
-                        call.operands.push_back(av);
+                        std::vector<const Expr*> one{item.init.get()};
+                        lower_call_arg_ptrs(ft, item.resolved_ctor, one, call.operands);
                         emit(std::move(call));
                     } else {
                         std::vector<std::unique_ptr<Expr>> none;
