@@ -10,6 +10,7 @@ add_library(cppc_lib STATIC
     src/common/diagnostics.cpp
     src/preprocess/preprocessor.cpp
     src/lex/lexer.cpp
+    src/ast/ast_clone.cpp
     src/ast/ast_printer.cpp
     src/parse/parser.cpp
     src/sema/type.cpp
