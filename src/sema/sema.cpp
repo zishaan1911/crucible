@@ -485,6 +485,9 @@ const Type* Sema::resolve_type_expr(const TypeExpr* te) {
     if (!te) {
         return types_.error_type();
     }
+    if (auto* rt = dynamic_cast<const ResolvedTypeExpr*>(te)) {
+        return rt->resolved ? rt->resolved : types_.error_type();
+    }
     if (auto* b = dynamic_cast<const BuiltinTypeExpr*>(te)) {
         switch (b->kind) {
             case BuiltinTypeExpr::Kind::Void: return types_.void_type();
@@ -503,6 +506,15 @@ const Type* Sema::resolve_type_expr(const TypeExpr* te) {
         }
     }
     if (auto* n = dynamic_cast<const NamedTypeExpr*>(te)) {
+        if (!n->template_args.empty()) {
+            auto [tmpl, owner_ns] =
+                lookup_struct_template(n->ns_parts, n->is_global_qualified, n->name);
+            if (!tmpl) {
+                diags_.error(n->span, "'" + n->name + "' is not a class template");
+                return types_.error_type();
+            }
+            return instantiate_struct_template(tmpl, owner_ns, n->template_args, n->span);
+        }
         Symbol* sym = lookup_symbol(n->ns_parts, n->is_global_qualified, n->name);
         if (!sym || sym->kind != SymbolKind::TypeAlias) {
             diags_.error(n->span, "unknown type name '" + n->name + "'");
@@ -709,6 +721,11 @@ void Sema::predeclare_structs(const std::vector<std::unique_ptr<StructDecl>>& st
                               const std::vector<std::unique_ptr<NamespaceDecl>>& nss,
                               NamespaceScope* scope) {
     for (const auto& sd : structs) {
+        if (!sd->template_params.empty()) {
+            scope->struct_templates[sd->name] = sd.get();
+            struct_tmpl_ns_[sd.get()] = scope;
+            continue;
+        }
         auto it = scope->symbols.find(sd->name);
         if (it != scope->symbols.end()) {
             if (it->second->kind == SymbolKind::TypeAlias && it->second->type &&
@@ -936,12 +953,18 @@ void Sema::register_container(const std::vector<TypeAliasDecl>& aliases,
         register_alias(al, scope);
     }
     for (const auto& sd : structs) {
+        if (!sd->template_params.empty()) continue;
         register_struct_definition(*sd, scope);
     }
     for (const auto& gv : globals) {
         register_global(*gv, scope);
     }
     for (const auto& fn : functions) {
+        if (!fn->template_params.empty()) {
+            scope->func_templates[fn->name].push_back(fn.get());
+            func_tmpl_ns_[fn.get()] = scope;
+            continue;
+        }
         register_function(*fn, scope);
     }
     for (const auto& sub : sub_nss) {
@@ -969,9 +992,11 @@ void Sema::analyze_namespace_bodies(const NamespaceDecl& ns, NamespaceScope* sco
     current_ns_ = scope;
 
     for (const auto& sd : ns.structs) {
+        if (!sd->template_params.empty()) continue;
         analyze_struct_methods(*sd);
     }
     for (const auto& fn : ns.functions) {
+        if (!fn->template_params.empty()) continue;
         if (fn->body) {
             analyze_function(*fn);
         }
@@ -985,6 +1010,7 @@ void Sema::analyze_namespace_bodies(const NamespaceDecl& ns, NamespaceScope* sco
 }
 
 bool Sema::analyze(TranslationUnit& tu) {
+    current_tu_ = &tu;
     predeclare_namespaces(tu.namespaces, root_ns_.get());
     predeclare_structs(tu.structs, tu.namespaces, root_ns_.get());
     register_container(tu.aliases, tu.using_directives, tu.structs, tu.globals, tu.functions,
@@ -992,9 +1018,11 @@ bool Sema::analyze(TranslationUnit& tu) {
 
     current_ns_ = root_ns_.get();
     for (const auto& sd : tu.structs) {
+        if (!sd->template_params.empty()) continue;
         analyze_struct_methods(*sd);
     }
     for (auto& fn : tu.functions) {
+        if (!fn->template_params.empty()) continue;
         if (fn->body) {
             analyze_function(*fn);
         }
@@ -1003,6 +1031,27 @@ bool Sema::analyze(TranslationUnit& tu) {
         NamespaceScope* child = get_or_create_child_ns(root_ns_.get(), ns->name);
         analyze_namespace_bodies(*ns, child);
     }
+
+    while (!pending_struct_bodies_.empty() || !pending_func_bodies_.empty()) {
+        auto s_batch = std::move(pending_struct_bodies_);
+        pending_struct_bodies_.clear();
+        for (auto& [sd, ns] : s_batch) {
+            NamespaceScope* prev = current_ns_;
+            current_ns_ = ns ? ns : root_ns_.get();
+            analyze_struct_methods(*sd);
+            current_ns_ = prev;
+        }
+        auto f_batch = std::move(pending_func_bodies_);
+        pending_func_bodies_.clear();
+        for (auto& [fn, ns] : f_batch) {
+            NamespaceScope* prev = current_ns_;
+            current_ns_ = ns ? ns : root_ns_.get();
+            if (fn->body) analyze_function(*fn);
+            current_ns_ = prev;
+        }
+    }
+
+    current_tu_ = nullptr;
     return !diags_.has_errors();
 }
 
@@ -1808,6 +1857,23 @@ const Type* Sema::analyze_expr(Expr& expr) {
         }
         const auto* st = dynamic_cast<const StructType*>(t->unqualified());
         if (!st) {
+            const Type* scalar_t = t->unqualified();
+            if (scalar_t->is_scalar() && !scalar_t->is_void()) {
+                if (ce->args.size() > 1) {
+                    diags_.error(ce->span, "too many initializers for scalar type '" +
+                                               t->to_string() + "'");
+                    expr.resolved_type = types_.error_type();
+                    return expr.resolved_type;
+                }
+                if (ce->args.size() == 1 && !is_assignable(scalar_t, arg_ts[0])) {
+                    diags_.error(ce->span, "cannot convert '" + arg_ts[0]->to_string() + "' to '" +
+                                               t->to_string() + "'");
+                    expr.resolved_type = types_.error_type();
+                    return expr.resolved_type;
+                }
+                expr.resolved_type = scalar_t;
+                return expr.resolved_type;
+            }
             diags_.error(ce->span, "'" + t->to_string() + "' is not a struct/class type");
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
@@ -2624,9 +2690,53 @@ const Type* Sema::analyze_expr(Expr& expr) {
             }
         }
 
+        if (!c->template_args.empty()) {
+            auto tmpl_cands = collect_func_template_candidates(
+                id_callee->ns_parts, id_callee->is_global_qualified, id_callee->name);
+            if (tmpl_cands.empty()) {
+                diags_.error(c->span, "no template named '" + id_callee->name + "'");
+                expr.resolved_type = types_.error_type();
+                return expr.resolved_type;
+            }
+            if (arg_error) {
+                expr.resolved_type = types_.error_type();
+                return expr.resolved_type;
+            }
+            std::vector<FunctionDecl*> inst_cands;
+            for (auto& [tmpl, owner_ns] : tmpl_cands) {
+                TemplateSubst subst;
+                std::string m_targs;
+                if (deduce_template_args(tmpl, c->template_args, arg_types, subst, m_targs,
+                                         c->span)) {
+                    if (FunctionDecl* inst = instantiate_func_template(tmpl, owner_ns, subst,
+                                                                       m_targs, c->span)) {
+                        inst_cands.push_back(inst);
+                    }
+                }
+            }
+            if (inst_cands.empty()) {
+                diags_.error(c->span,
+                             "no matching function template for call to '" + id_callee->name + "'");
+                expr.resolved_type = types_.error_type();
+                return expr.resolved_type;
+            }
+            FunctionDecl* chosen =
+                resolve_overload(inst_cands, c->args, arg_types, c->span, id_callee->name);
+            if (!chosen) {
+                expr.resolved_type = types_.error_type();
+                return expr.resolved_type;
+            }
+            const auto* fn_type = dynamic_cast<const FunctionType*>(chosen->resolved_type);
+            c->resolved_callee = chosen;
+            expr.resolved_type = fn_type->return_type();
+            return expr.resolved_type;
+        }
+
         auto candidates = collect_overload_candidates(
             id_callee->ns_parts, id_callee->is_global_qualified, id_callee->name);
-        if (candidates.empty()) {
+        auto tmpl_cands = collect_func_template_candidates(
+            id_callee->ns_parts, id_callee->is_global_qualified, id_callee->name);
+        if (candidates.empty() && tmpl_cands.empty()) {
             diags_.error(c->span, "call to undeclared function '" + id_callee->name + "'");
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
@@ -2636,8 +2746,52 @@ const Type* Sema::analyze_expr(Expr& expr) {
             return expr.resolved_type;
         }
 
-        FunctionDecl* chosen =
-            resolve_overload(candidates, c->args, arg_types, c->span, id_callee->name);
+        FunctionDecl* chosen = nullptr;
+        if (tmpl_cands.empty()) {
+            chosen = resolve_overload(candidates, c->args, arg_types, c->span, id_callee->name);
+        } else {
+            std::vector<FunctionDecl*> inst_cands;
+            std::vector<TemplateArg> no_explicit;
+            for (auto& [tmpl, owner_ns] : tmpl_cands) {
+                TemplateSubst subst;
+                std::string m_targs;
+                if (deduce_template_args(tmpl, no_explicit, arg_types, subst, m_targs, c->span)) {
+                    if (FunctionDecl* inst = instantiate_func_template(tmpl, owner_ns, subst,
+                                                                       m_targs, c->span)) {
+                        inst_cands.push_back(inst);
+                    }
+                }
+            }
+            if (candidates.empty()) {
+                if (inst_cands.empty()) {
+                    diags_.error(c->span, "no matching function for call to '" + id_callee->name +
+                                              "'");
+                    expr.resolved_type = types_.error_type();
+                    return expr.resolved_type;
+                }
+                chosen = resolve_overload(inst_cands, c->args, arg_types, c->span, id_callee->name);
+            } else if (inst_cands.empty()) {
+                chosen = resolve_overload(candidates, c->args, arg_types, c->span, id_callee->name);
+            } else {
+                std::vector<FunctionDecl*> combined = candidates;
+                combined.insert(combined.end(), inst_cands.begin(), inst_cands.end());
+                auto cp = diags_.checkpoint();
+                chosen = resolve_overload(combined, c->args, arg_types, c->span, id_callee->name,
+                                          false);
+                if (!chosen) {
+                    // Prefer non-template over template on exact tie; otherwise report combined error
+                    diags_.restore(cp);
+                    auto cp2 = diags_.checkpoint();
+                    chosen = resolve_overload(candidates, c->args, arg_types, c->span,
+                                              id_callee->name, false);
+                    if (!chosen) {
+                        diags_.restore(cp2);
+                        chosen = resolve_overload(combined, c->args, arg_types, c->span,
+                                                  id_callee->name, true);
+                    }
+                }
+            }
+        }
         if (!chosen) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
@@ -2650,6 +2804,414 @@ const Type* Sema::analyze_expr(Expr& expr) {
 
     expr.resolved_type = types_.error_type();
     return expr.resolved_type;
+}
+
+std::pair<StructDecl*, NamespaceScope*> Sema::lookup_struct_template(
+    const std::vector<std::string>& ns_parts, bool is_global_qualified, const std::string& name) {
+    auto find_in_ns = [&](auto& self, NamespaceScope* ns,
+                          std::unordered_set<const NamespaceScope*>& vis)
+        -> std::pair<StructDecl*, NamespaceScope*> {
+        if (!ns || !vis.insert(ns).second) return {nullptr, nullptr};
+        auto it = ns->struct_templates.find(name);
+        if (it != ns->struct_templates.end()) return {it->second, ns};
+        for (NamespaceScope* uns : ns->using_namespaces) {
+            auto r = self(self, uns, vis);
+            if (r.first) return r;
+        }
+        return {nullptr, nullptr};
+    };
+
+    if (is_global_qualified || !ns_parts.empty()) {
+        NamespaceScope* cur = find_qualified_namespace(ns_parts, is_global_qualified);
+        if (!cur) return {nullptr, nullptr};
+        auto it = cur->struct_templates.find(name);
+        if (it != cur->struct_templates.end()) return {it->second, cur};
+        return {nullptr, nullptr};
+    }
+
+    for (auto bit = block_using_stack_.rbegin(); bit != block_using_stack_.rend(); ++bit) {
+        for (NamespaceScope* uns : *bit) {
+            std::unordered_set<const NamespaceScope*> vis;
+            auto r = find_in_ns(find_in_ns, uns, vis);
+            if (r.first) return r;
+        }
+    }
+    for (NamespaceScope* sc = current_ns_; sc != nullptr; sc = sc->parent) {
+        std::unordered_set<const NamespaceScope*> vis;
+        auto r = find_in_ns(find_in_ns, sc, vis);
+        if (r.first) return r;
+    }
+    return {nullptr, nullptr};
+}
+
+std::vector<std::pair<FunctionDecl*, NamespaceScope*>> Sema::collect_func_template_candidates(
+    const std::vector<std::string>& ns_parts, bool is_global_qualified, const std::string& name) {
+    std::vector<std::pair<FunctionDecl*, NamespaceScope*>> result;
+    std::unordered_set<FunctionDecl*> seen;
+    auto add_from_ns = [&](NamespaceScope* ns) {
+        if (!ns) return;
+        auto it = ns->func_templates.find(name);
+        if (it != ns->func_templates.end()) {
+            for (FunctionDecl* fn : it->second) {
+                if (seen.insert(fn).second) result.emplace_back(fn, ns);
+            }
+        }
+    };
+
+    if (is_global_qualified || !ns_parts.empty()) {
+        NamespaceScope* cur = find_qualified_namespace(ns_parts, is_global_qualified);
+        add_from_ns(cur);
+        return result;
+    }
+
+    std::unordered_set<const NamespaceScope*> vis;
+    auto collect_rec = [&](auto& self, NamespaceScope* ns) -> void {
+        if (!ns || !vis.insert(ns).second) return;
+        add_from_ns(ns);
+        for (NamespaceScope* uns : ns->using_namespaces) {
+            self(self, uns);
+        }
+    };
+
+    bool checked_blocks = false;
+    for (NamespaceScope* sc = current_ns_; sc != nullptr; sc = sc->parent) {
+        if (!checked_blocks) {
+            checked_blocks = true;
+            for (auto bit = block_using_stack_.rbegin(); bit != block_using_stack_.rend(); ++bit) {
+                for (NamespaceScope* uns : *bit) {
+                    collect_rec(collect_rec, uns);
+                }
+            }
+        }
+        collect_rec(collect_rec, sc);
+        if (!result.empty()) break;
+    }
+    return result;
+}
+
+std::optional<int64_t> Sema::eval_const_int_expr(const Expr* e) {
+    if (!e) return std::nullopt;
+    if (auto* il = dynamic_cast<const IntLiteralExpr*>(e)) {
+        return static_cast<int64_t>(il->value);
+    }
+    if (auto* cl = dynamic_cast<const CharLiteralExpr*>(e)) {
+        return static_cast<int64_t>(cl->value);
+    }
+    if (auto* bl = dynamic_cast<const BoolLiteralExpr*>(e)) {
+        return bl->value ? 1 : 0;
+    }
+    if (auto* u = dynamic_cast<const UnaryExpr*>(e)) {
+        auto v = eval_const_int_expr(u->operand.get());
+        if (!v) return std::nullopt;
+        if (u->op == UnaryOp::Pos) return *v;
+        if (u->op == UnaryOp::Neg) return -(*v);
+        if (u->op == UnaryOp::BitNot) return ~(*v);
+        if (u->op == UnaryOp::LogicalNot) return (*v == 0) ? 1 : 0;
+        return std::nullopt;
+    }
+    if (auto* b = dynamic_cast<const BinaryExpr*>(e)) {
+        auto lv = eval_const_int_expr(b->lhs.get());
+        auto rv = eval_const_int_expr(b->rhs.get());
+        if (!lv || !rv) return std::nullopt;
+        switch (b->op) {
+            case BinaryOp::Add: return *lv + *rv;
+            case BinaryOp::Sub: return *lv - *rv;
+            case BinaryOp::Mul: return *lv * *rv;
+            case BinaryOp::Div: return (*rv != 0) ? std::optional<int64_t>(*lv / *rv) : std::nullopt;
+            case BinaryOp::Mod: return (*rv != 0) ? std::optional<int64_t>(*lv % *rv) : std::nullopt;
+            case BinaryOp::Shl: return *lv << *rv;
+            case BinaryOp::Shr: return *lv >> *rv;
+            default: return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+static std::string encode_nontype_mangle(int64_t v) {
+    if (v < 0) return "Ln" + std::to_string(-v) + "E";
+    return "L" + std::to_string(v) + "E";
+}
+
+const Type* Sema::instantiate_struct_template(StructDecl* tmpl, NamespaceScope* owner_ns,
+                                              const std::vector<TemplateArg>& args,
+                                              SourceSpan use_span) {
+    if (!tmpl || !current_tu_) return types_.error_type();
+    if (args.size() != tmpl->template_params.size()) {
+        diags_.error(use_span, "wrong number of template arguments for '" + tmpl->name + "'");
+        return types_.error_type();
+    }
+
+    TemplateSubst subst;
+    std::string mangled_targs;
+    std::vector<const Type*> targs_vec;
+    std::vector<std::optional<int64_t>> ntargs_vec;
+
+    for (size_t i = 0; i < tmpl->template_params.size(); ++i) {
+        const auto& tp = tmpl->template_params[i];
+        const auto& arg = args[i];
+        if (tp.kind == TemplateParam::Kind::Type) {
+            if (!arg.is_type) {
+                diags_.error(use_span, "expected type for template parameter '" + tp.name + "'");
+                return types_.error_type();
+            }
+            const Type* resolved_t = resolve_type_expr(arg.type_arg.get());
+            if (resolved_t->is_error()) return types_.error_type();
+            subst.type_map[tp.name] = resolved_t;
+            mangled_targs += Mangler::mangle_type(resolved_t);
+            targs_vec.push_back(resolved_t);
+            ntargs_vec.push_back(std::nullopt);
+        } else {
+            if (arg.is_type) {
+                diags_.error(use_span,
+                             "expected constant integer for template parameter '" + tp.name + "'");
+                return types_.error_type();
+            }
+            auto iv = eval_const_int_expr(arg.expr_arg.get());
+            if (!iv) {
+                diags_.error(use_span, "template non-type argument must be a constant integer");
+                return types_.error_type();
+            }
+            subst.nontype_map[tp.name] = *iv;
+            mangled_targs += encode_nontype_mangle(*iv);
+            targs_vec.push_back(nullptr);
+            ntargs_vec.push_back(*iv);
+        }
+    }
+
+    std::string cache_key =
+        std::to_string(reinterpret_cast<uintptr_t>(tmpl)) + "#" + mangled_targs;
+    if (auto it = struct_inst_cache_.find(cache_key); it != struct_inst_cache_.end()) {
+        return it->second;
+    }
+
+    if (total_instantiations_ >= 256) {
+        diags_.error(use_span, "template instantiation depth/limit exceeded");
+        return types_.error_type();
+    }
+    ++total_instantiations_;
+
+    std::string inst_name = tmpl->name + "_I_" + mangled_targs + "_E";
+    StructType* inst_st =
+        types_.create_struct_type(inst_name, tmpl->namespace_path, tmpl->is_class);
+    inst_st->set_template_instantiation(tmpl, std::move(targs_vec), std::move(ntargs_vec));
+    struct_inst_cache_[cache_key] = inst_st;
+
+    auto inst_sd = ASTCloner::clone_struct(*tmpl, inst_name, inst_st, subst);
+    StructDecl* raw_sd = inst_sd.get();
+    current_tu_->instantiated_structs.push_back(std::move(inst_sd));
+
+    NamespaceScope* prev_ns = current_ns_;
+    current_ns_ = owner_ns ? owner_ns : root_ns_.get();
+    register_struct_definition(*raw_sd, current_ns_);
+    current_ns_ = prev_ns;
+
+    pending_struct_bodies_.emplace_back(raw_sd, owner_ns ? owner_ns : root_ns_.get());
+    return inst_st;
+}
+
+bool Sema::deduce_from_type(const TypeExpr* param_te, const Type* arg_type,
+                            const std::unordered_set<std::string>& type_param_names,
+                            const std::unordered_set<std::string>& nontype_param_names,
+                            TemplateSubst& subst) {
+    if (!param_te || !arg_type) return false;
+    if (auto* q = dynamic_cast<const QualTypeExpr*>(param_te)) {
+        return deduce_from_type(q->inner.get(), arg_type->strip_ref()->unqualified(),
+                                type_param_names, nontype_param_names, subst);
+    }
+    if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(param_te)) {
+        return deduce_from_type(r->pointee.get(), arg_type->strip_ref(), type_param_names,
+                                nontype_param_names, subst);
+    }
+    if (auto* p = dynamic_cast<const PointerTypeExpr*>(param_te)) {
+        const Type* dt = decay_type(arg_type);
+        const auto* pt = dynamic_cast<const PointerType*>(dt);
+        if (!pt) return false;
+        return deduce_from_type(p->pointee.get(), pt->pointee(), type_param_names,
+                                nontype_param_names, subst);
+    }
+    if (auto* n = dynamic_cast<const NamedTypeExpr*>(param_te)) {
+        if (!n->is_global_qualified && n->ns_parts.empty() && n->template_args.empty() &&
+            type_param_names.count(n->name) > 0) {
+            const Type* candidate = decay_type(arg_type);
+            if (auto it = subst.type_map.find(n->name); it != subst.type_map.end()) {
+                return it->second == candidate;
+            }
+            subst.type_map[n->name] = candidate;
+            return true;
+        }
+        if (!n->template_args.empty()) {
+            const Type* stripped = arg_type->strip_ref()->unqualified();
+            const auto* arg_st = dynamic_cast<const StructType*>(stripped);
+            if (!arg_st || !arg_st->template_origin()) return false;
+            auto [tmpl, owner_ns] =
+                lookup_struct_template(n->ns_parts, n->is_global_qualified, n->name);
+            (void)owner_ns;
+            if (!tmpl || arg_st->template_origin() != tmpl) return false;
+            if (n->template_args.size() != tmpl->template_params.size()) return false;
+            for (size_t k = 0; k < tmpl->template_params.size(); ++k) {
+                const auto& tp = tmpl->template_params[k];
+                const auto& ta = n->template_args[k];
+                if (tp.kind == TemplateParam::Kind::Type) {
+                    if (!ta.is_type || k >= arg_st->template_type_args().size() ||
+                        !arg_st->template_type_args()[k]) {
+                        return false;
+                    }
+                    if (!deduce_from_type(ta.type_arg.get(), arg_st->template_type_args()[k],
+                                          type_param_names, nontype_param_names, subst)) {
+                        return false;
+                    }
+                } else {
+                    if (ta.is_type || k >= arg_st->template_nontype_args().size() ||
+                        !arg_st->template_nontype_args()[k].has_value()) {
+                        return false;
+                    }
+                    int64_t val = *arg_st->template_nontype_args()[k];
+                    if (auto* id = dynamic_cast<const IdentifierExpr*>(ta.expr_arg.get())) {
+                        if (nontype_param_names.count(id->name) > 0) {
+                            if (auto it = subst.nontype_map.find(id->name);
+                                it != subst.nontype_map.end()) {
+                                if (it->second != val) return false;
+                            } else {
+                                subst.nontype_map[id->name] = val;
+                            }
+                            continue;
+                        }
+                    }
+                    auto cv = eval_const_int_expr(ta.expr_arg.get());
+                    if (!cv || *cv != val) return false;
+                }
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+bool Sema::deduce_template_args(const FunctionDecl* tmpl,
+                                const std::vector<TemplateArg>& explicit_args,
+                                const std::vector<const Type*>& arg_types, TemplateSubst& out_subst,
+                                std::string& out_mangled_targs, SourceSpan call_span) {
+    (void)call_span;
+    if (!tmpl) return false;
+    if (explicit_args.size() > tmpl->template_params.size()) return false;
+
+    size_t min_p = tmpl->params.size();
+    while (min_p > 0 && tmpl->params[min_p - 1].default_value != nullptr) --min_p;
+    if (arg_types.size() < min_p || arg_types.size() > tmpl->params.size()) return false;
+
+    std::unordered_set<std::string> type_names;
+    std::unordered_set<std::string> nontype_names;
+    for (const auto& tp : tmpl->template_params) {
+        if (tp.kind == TemplateParam::Kind::Type) type_names.insert(tp.name);
+        else nontype_names.insert(tp.name);
+    }
+
+    NamespaceScope* prev_ns = current_ns_;
+    auto it_ns = func_tmpl_ns_.find(tmpl);
+    if (it_ns != func_tmpl_ns_.end() && it_ns->second) {
+        current_ns_ = it_ns->second;
+    }
+
+    for (size_t i = 0; i < explicit_args.size(); ++i) {
+        const auto& tp = tmpl->template_params[i];
+        const auto& ea = explicit_args[i];
+        if (tp.kind == TemplateParam::Kind::Type) {
+            if (!ea.is_type) {
+                current_ns_ = prev_ns;
+                return false;
+            }
+            const Type* rt = resolve_type_expr(ea.type_arg.get());
+            if (rt->is_error()) {
+                current_ns_ = prev_ns;
+                return false;
+            }
+            out_subst.type_map[tp.name] = rt;
+        } else {
+            if (ea.is_type) {
+                current_ns_ = prev_ns;
+                return false;
+            }
+            auto iv = eval_const_int_expr(ea.expr_arg.get());
+            if (!iv) {
+                current_ns_ = prev_ns;
+                return false;
+            }
+            out_subst.nontype_map[tp.name] = *iv;
+        }
+    }
+
+    for (size_t i = 0; i < arg_types.size(); ++i) {
+        if (!deduce_from_type(tmpl->params[i].type.get(), arg_types[i], type_names, nontype_names,
+                              out_subst)) {
+            current_ns_ = prev_ns;
+            return false;
+        }
+    }
+    current_ns_ = prev_ns;
+
+    out_mangled_targs.clear();
+    for (const auto& tp : tmpl->template_params) {
+        if (tp.kind == TemplateParam::Kind::Type) {
+            auto it = out_subst.type_map.find(tp.name);
+            if (it == out_subst.type_map.end()) return false;
+            out_mangled_targs += Mangler::mangle_type(it->second);
+        } else {
+            auto it = out_subst.nontype_map.find(tp.name);
+            if (it == out_subst.nontype_map.end()) return false;
+            out_mangled_targs += encode_nontype_mangle(it->second);
+        }
+    }
+    return true;
+}
+
+FunctionDecl* Sema::instantiate_func_template(FunctionDecl* tmpl, NamespaceScope* owner_ns,
+                                              const TemplateSubst& subst,
+                                              const std::string& mangled_targs,
+                                              SourceSpan use_span) {
+    if (!tmpl || !current_tu_) return nullptr;
+    std::string cache_key =
+        std::to_string(reinterpret_cast<uintptr_t>(tmpl)) + "#" + mangled_targs;
+    if (auto it = func_inst_cache_.find(cache_key); it != func_inst_cache_.end()) {
+        return it->second;
+    }
+    if (total_instantiations_ >= 256) {
+        diags_.error(use_span, "template instantiation depth/limit exceeded");
+        return nullptr;
+    }
+    ++total_instantiations_;
+
+    auto inst_fn = ASTCloner::clone_function(*tmpl, subst);
+    FunctionDecl* raw_fn = inst_fn.get();
+
+    NamespaceScope* prev_ns = current_ns_;
+    current_ns_ = owner_ns ? owner_ns : root_ns_.get();
+
+    const Type* ret_type = resolve_type_expr(raw_fn->return_type.get());
+    std::vector<const Type*> param_types;
+    param_types.reserve(raw_fn->params.size());
+    for (auto& p : raw_fn->params) {
+        const Type* pt = nullptr;
+        if (auto* arr = dynamic_cast<const ArrayTypeExpr*>(p.type.get())) {
+            pt = types_.get_pointer_type(resolve_type_expr(arr->element.get()));
+        } else {
+            pt = resolve_type_expr(p.type.get());
+            if (auto* at = dynamic_cast<const ArrayType*>(pt->unqualified())) {
+                pt = types_.get_pointer_type(at->element_type());
+            }
+        }
+        if (p.default_value) analyze_expr(*p.default_value);
+        param_types.push_back(pt);
+    }
+    current_ns_ = prev_ns;
+
+    raw_fn->resolved_type = types_.get_function_type(ret_type, param_types, false);
+    raw_fn->mangled_name = Mangler::mangle_template_function(raw_fn->namespace_path, raw_fn->name,
+                                                             mangled_targs, param_types);
+
+    func_inst_cache_[cache_key] = raw_fn;
+    current_tu_->instantiated_functions.push_back(std::move(inst_fn));
+    pending_func_bodies_.emplace_back(raw_fn, owner_ns ? owner_ns : root_ns_.get());
+    return raw_fn;
 }
 
 }  // namespace cppc
