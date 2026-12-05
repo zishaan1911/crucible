@@ -11,7 +11,22 @@ enum class TypeKind {
     Error,
     Void,
     Bool,
+    Char,
+    UChar,
+    Short,
+    UShort,
     Int,
+    UInt,
+    Long,
+    ULong,
+    LongLong,
+    ULongLong,
+    Double,
+    Nullptr,
+    Pointer,
+    Reference,
+    Array,
+    Const,
     Function,
 };
 
@@ -23,11 +38,70 @@ public:
     virtual uint32_t size_bytes() const = 0;
     virtual uint32_t align_bytes() const = 0;
 
-    bool is_error() const { return kind() == TypeKind::Error; }
-    bool is_void() const { return kind() == TypeKind::Void; }
-    bool is_bool() const { return kind() == TypeKind::Bool; }
-    bool is_int() const { return kind() == TypeKind::Int; }
-    bool is_integral() const { return is_bool() || is_int(); }
+    virtual const Type* unqualified() const { return this; }
+    virtual const Type* strip_ref() const { return this; }
+    const Type* base_type() const { return strip_ref()->unqualified(); }
+
+    bool is_const() const { return kind() == TypeKind::Const; }
+    bool is_error() const { return unqualified()->kind() == TypeKind::Error; }
+    bool is_void() const { return unqualified()->kind() == TypeKind::Void; }
+    bool is_bool() const { return unqualified()->kind() == TypeKind::Bool; }
+    bool is_int() const { return unqualified()->kind() == TypeKind::Int; }
+    bool is_floating() const { return unqualified()->kind() == TypeKind::Double; }
+    bool is_nullptr() const { return unqualified()->kind() == TypeKind::Nullptr; }
+    bool is_pointer() const { return unqualified()->kind() == TypeKind::Pointer; }
+    bool is_reference() const { return kind() == TypeKind::Reference; }
+    bool is_array() const { return unqualified()->kind() == TypeKind::Array; }
+
+    bool is_integer() const {
+        switch (unqualified()->kind()) {
+            case TypeKind::Bool:
+            case TypeKind::Char:
+            case TypeKind::UChar:
+            case TypeKind::Short:
+            case TypeKind::UShort:
+            case TypeKind::Int:
+            case TypeKind::UInt:
+            case TypeKind::Long:
+            case TypeKind::ULong:
+            case TypeKind::LongLong:
+            case TypeKind::ULongLong:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool is_signed() const {
+        switch (unqualified()->kind()) {
+            case TypeKind::Char:
+            case TypeKind::Short:
+            case TypeKind::Int:
+            case TypeKind::Long:
+            case TypeKind::LongLong:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool is_unsigned() const {
+        switch (unqualified()->kind()) {
+            case TypeKind::Bool:
+            case TypeKind::UChar:
+            case TypeKind::UShort:
+            case TypeKind::UInt:
+            case TypeKind::ULong:
+            case TypeKind::ULongLong:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool is_integral() const { return is_integer(); }
+    bool is_arithmetic() const { return is_integer() || is_floating(); }
+    bool is_scalar() const { return is_arithmetic() || is_pointer() || is_nullptr(); }
 };
 
 class BuiltinType : public Type {
@@ -41,6 +115,68 @@ public:
 
 private:
     TypeKind kind_;
+};
+
+class ConstType : public Type {
+public:
+    explicit ConstType(const Type* inner) : inner_(inner) {}
+
+    TypeKind kind() const override { return TypeKind::Const; }
+    std::string to_string() const override { return "const " + inner_->to_string(); }
+    uint32_t size_bytes() const override { return inner_->size_bytes(); }
+    uint32_t align_bytes() const override { return inner_->align_bytes(); }
+    const Type* unqualified() const override { return inner_->unqualified(); }
+    const Type* inner() const { return inner_; }
+
+private:
+    const Type* inner_;
+};
+
+class PointerType : public Type {
+public:
+    explicit PointerType(const Type* pointee) : pointee_(pointee) {}
+
+    TypeKind kind() const override { return TypeKind::Pointer; }
+    std::string to_string() const override { return pointee_->to_string() + "*"; }
+    uint32_t size_bytes() const override { return 8; }
+    uint32_t align_bytes() const override { return 8; }
+    const Type* pointee() const { return pointee_; }
+
+private:
+    const Type* pointee_;
+};
+
+class ReferenceType : public Type {
+public:
+    explicit ReferenceType(const Type* pointee) : pointee_(pointee) {}
+
+    TypeKind kind() const override { return TypeKind::Reference; }
+    std::string to_string() const override { return pointee_->to_string() + "&"; }
+    uint32_t size_bytes() const override { return 8; }
+    uint32_t align_bytes() const override { return 8; }
+    const Type* strip_ref() const override { return pointee_; }
+    const Type* pointee() const { return pointee_; }
+
+private:
+    const Type* pointee_;
+};
+
+class ArrayType : public Type {
+public:
+    ArrayType(const Type* elem, uint64_t count) : elem_(elem), count_(count) {}
+
+    TypeKind kind() const override { return TypeKind::Array; }
+    std::string to_string() const override;
+    uint32_t size_bytes() const override {
+        return static_cast<uint32_t>(elem_->size_bytes() * count_);
+    }
+    uint32_t align_bytes() const override { return elem_->align_bytes(); }
+    const Type* element_type() const { return elem_; }
+    uint64_t count() const { return count_; }
+
+private:
+    const Type* elem_;
+    uint64_t count_;
 };
 
 class FunctionType : public Type {
@@ -68,15 +204,46 @@ public:
     const Type* error_type() const { return error_.get(); }
     const Type* void_type() const { return void_.get(); }
     const Type* bool_type() const { return bool_.get(); }
+    const Type* char_type() const { return char_.get(); }
+    const Type* uchar_type() const { return uchar_.get(); }
+    const Type* short_type() const { return short_.get(); }
+    const Type* ushort_type() const { return ushort_.get(); }
     const Type* int_type() const { return int_.get(); }
+    const Type* uint_type() const { return uint_.get(); }
+    const Type* long_type() const { return long_.get(); }
+    const Type* ulong_type() const { return ulong_.get(); }
+    const Type* long_long_type() const { return long_long_.get(); }
+    const Type* ulong_long_type() const { return ulong_long_.get(); }
+    const Type* double_type() const { return double_.get(); }
+    const Type* nullptr_type() const { return nullptr_.get(); }
 
+    const Type* get_const_type(const Type* inner);
+    const PointerType* get_pointer_type(const Type* pointee);
+    const ReferenceType* get_reference_type(const Type* pointee);
+    const ArrayType* get_array_type(const Type* elem, uint64_t count);
     const FunctionType* get_function_type(const Type* ret, std::vector<const Type*> params);
 
 private:
     std::unique_ptr<BuiltinType> error_;
     std::unique_ptr<BuiltinType> void_;
     std::unique_ptr<BuiltinType> bool_;
+    std::unique_ptr<BuiltinType> char_;
+    std::unique_ptr<BuiltinType> uchar_;
+    std::unique_ptr<BuiltinType> short_;
+    std::unique_ptr<BuiltinType> ushort_;
     std::unique_ptr<BuiltinType> int_;
+    std::unique_ptr<BuiltinType> uint_;
+    std::unique_ptr<BuiltinType> long_;
+    std::unique_ptr<BuiltinType> ulong_;
+    std::unique_ptr<BuiltinType> long_long_;
+    std::unique_ptr<BuiltinType> ulong_long_;
+    std::unique_ptr<BuiltinType> double_;
+    std::unique_ptr<BuiltinType> nullptr_;
+
+    std::vector<std::unique_ptr<ConstType>> const_types_;
+    std::vector<std::unique_ptr<PointerType>> ptr_types_;
+    std::vector<std::unique_ptr<ReferenceType>> ref_types_;
+    std::vector<std::unique_ptr<ArrayType>> arr_types_;
     std::vector<std::unique_ptr<FunctionType>> fn_types_;
 };
 
