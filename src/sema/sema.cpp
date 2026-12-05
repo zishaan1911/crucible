@@ -292,27 +292,41 @@ FunctionDecl* Sema::resolve_overload(const std::vector<FunctionDecl*>& candidate
                                      const std::vector<std::unique_ptr<Expr>>& args,
                                      const std::vector<const Type*>& arg_types,
                                      SourceSpan call_span, const std::string& callee_name,
-                                     bool emit_diag) {
+                                     bool emit_diag, std::optional<bool> obj_const) {
     std::vector<const Expr*> ptrs;
     ptrs.reserve(args.size());
     for (const auto& a : args) ptrs.push_back(a.get());
-    return resolve_overload_exprs(candidates, ptrs, arg_types, call_span, callee_name, emit_diag);
+    return resolve_overload_exprs(candidates, ptrs, arg_types, call_span, callee_name, emit_diag,
+                                  obj_const);
 }
 
 FunctionDecl* Sema::resolve_overload_exprs(const std::vector<FunctionDecl*>& candidates,
                                            const std::vector<const Expr*>& args,
                                            const std::vector<const Type*>& arg_types,
                                            SourceSpan call_span, const std::string& callee_name,
-                                           bool emit_diag) {
+                                           bool emit_diag, std::optional<bool> obj_const) {
     struct Viable {
         FunctionDecl* fn;
         std::vector<ConvRank> ranks;
     };
     std::vector<Viable> viable;
 
+    bool has_const_cand = false;
+    if (obj_const.has_value() && *obj_const) {
+        for (FunctionDecl* fn : candidates) {
+            if (fn->is_const_method) {
+                has_const_cand = true;
+                break;
+            }
+        }
+    }
+
     for (FunctionDecl* fn : candidates) {
         const auto* fn_type = dynamic_cast<const FunctionType*>(fn->resolved_type);
         if (!fn_type) continue;
+        if (obj_const.has_value() && *obj_const && has_const_cand && !fn->is_const_method) {
+            continue;
+        }
 
         size_t max_params = fn_type->params().size();
         size_t min_params = max_params;
@@ -324,6 +338,9 @@ FunctionDecl* Sema::resolve_overload_exprs(const std::vector<FunctionDecl*>& can
         if (!fn_type->is_variadic() && args.size() > max_params) continue;
 
         std::vector<ConvRank> ranks;
+        if (obj_const.has_value() && !(*obj_const)) {
+            ranks.push_back(fn->is_const_method ? ConvRank::Promotion : ConvRank::Exact);
+        }
         bool ok = true;
         for (size_t i = 0; i < args.size(); ++i) {
             if (i >= max_params) {
@@ -1553,7 +1570,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
             return expr.resolved_type;
         }
         FunctionDecl* chosen =
-            resolve_overload(cands, mc->args, arg_ts, mc->span, mc->method_name);
+            resolve_overload(cands, mc->args, arg_ts, mc->span, mc->method_name, true, obj_const);
         if (!chosen) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
@@ -1788,8 +1805,8 @@ const Type* Sema::analyze_expr(Expr& expr) {
             }
             std::vector<const Expr*> idx_exprs{sub->index.get()};
             std::vector<const Type*> idx_types{it_raw};
-            FunctionDecl* chosen =
-                resolve_overload_exprs(cands, idx_exprs, idx_types, sub->span, "operator[]");
+            FunctionDecl* chosen = resolve_overload_exprs(
+                cands, idx_exprs, idx_types, sub->span, "operator[]", true, stripped->is_const());
             if (!chosen) {
                 expr.resolved_type = types_.error_type();
                 return expr.resolved_type;
@@ -1941,8 +1958,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
             if (!member_cands.empty()) {
                 std::vector<const Expr*> rhs_exprs{b->rhs.get()};
                 std::vector<const Type*> rhs_types{rt_raw};
-                FunctionDecl* chosen = resolve_overload_exprs(
-                    member_cands, rhs_exprs, rhs_types, b->span, op_name, false);
+                FunctionDecl* chosen =
+                    resolve_overload_exprs(member_cands, rhs_exprs, rhs_types, b->span, op_name,
+                                           false, lhs_const);
                 if (chosen) {
                     check_access(to_sema_access(chosen->access), lst, b->span, op_name);
                     if (lhs_const && !chosen->is_const_method) {
@@ -1996,7 +2014,7 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     std::vector<const Expr*> rhs_exprs{b->rhs.get()};
                     std::vector<const Type*> rhs_types{rt_raw};
                     resolve_overload_exprs(member_cands, rhs_exprs, rhs_types, b->span, op_name,
-                                           true);
+                                           true, lhs_const);
                     expr.resolved_type = types_.error_type();
                     return expr.resolved_type;
                 }
@@ -2258,8 +2276,8 @@ const Type* Sema::analyze_expr(Expr& expr) {
                 expr.resolved_type = types_.error_type();
                 return expr.resolved_type;
             }
-            FunctionDecl* chosen =
-                resolve_overload(op_cands, c->args, arg_types, c->span, "operator()");
+            FunctionDecl* chosen = resolve_overload(
+                op_cands, c->args, arg_types, c->span, "operator()", true, stripped->is_const());
             if (!chosen) {
                 expr.resolved_type = types_.error_type();
                 return expr.resolved_type;
@@ -2296,8 +2314,9 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     expr.resolved_type = types_.error_type();
                     return expr.resolved_type;
                 }
-                FunctionDecl* chosen =
-                    resolve_overload(method_cands, c->args, arg_types, c->span, id_callee->name);
+                FunctionDecl* chosen = resolve_overload(
+                    method_cands, c->args, arg_types, c->span, id_callee->name, true,
+                    current_method_const_);
                 if (!chosen) {
                     expr.resolved_type = types_.error_type();
                     return expr.resolved_type;
