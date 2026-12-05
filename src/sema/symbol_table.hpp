@@ -25,6 +25,8 @@ struct Symbol {
     const Type* type = nullptr;
     SourceSpan decl_span{};
     FunctionDecl* func_decl = nullptr;
+    bool is_global = false;
+    std::string mangled_name;
 };
 
 class SymbolTable {

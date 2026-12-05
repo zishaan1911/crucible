@@ -70,6 +70,17 @@ void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
         printer.print_type(al.target_type.get());
         os << "\n";
     }
+    for (const auto& gv : tu.globals) {
+        printer.indent();
+        os << "GlobalVarDecl " << (gv->is_extern_c ? "extern \"C\" " : "");
+        printer.print_type(gv->type.get());
+        os << " " << gv->name << "\n";
+        if (gv->init) {
+            printer.depth_ = 2;
+            printer.print_expr(*gv->init);
+            printer.depth_ = 1;
+        }
+    }
     for (const auto& fn : tu.functions) {
         printer.print_function(*fn);
     }
@@ -150,6 +161,10 @@ void ASTPrinter::print_function(const FunctionDecl& fn) {
         if (!fn.params[i].name.empty()) {
             os_ << " " << fn.params[i].name;
         }
+    }
+    if (fn.is_variadic) {
+        if (!fn.params.empty()) os_ << ", ";
+        os_ << "...";
     }
     os_ << ")";
     if (!fn.body) {
@@ -237,6 +252,19 @@ void ASTPrinter::print_stmt(const Stmt& s) {
             print_expr(*r->value);
             --depth_;
         }
+    } else if (auto* sw = dynamic_cast<const SwitchStmt*>(&s)) {
+        os_ << "SwitchStmt\n";
+        ++depth_;
+        print_expr(*sw->cond);
+        for (const auto& c : sw->cases) {
+            indent();
+            if (c.value.has_value()) os_ << "Case " << *c.value << "\n";
+            else os_ << "Default\n";
+            ++depth_;
+            for (const auto& st : c.stmts) print_stmt(*st);
+            --depth_;
+        }
+        --depth_;
     } else {
         os_ << "<unknown-stmt>\n";
     }
@@ -250,6 +278,8 @@ void ASTPrinter::print_expr(const Expr& e) {
         os_ << "FloatLiteral " << fl->value << "\n";
     } else if (auto* cl = dynamic_cast<const CharLiteralExpr*>(&e)) {
         os_ << "CharLiteral " << static_cast<int>(cl->value) << "\n";
+    } else if (auto* sl = dynamic_cast<const StringLiteralExpr*>(&e)) {
+        os_ << "StringLiteral \"" << sl->value << "\"\n";
     } else if (auto* bl = dynamic_cast<const BoolLiteralExpr*>(&e)) {
         os_ << "BoolLiteral " << (bl->value ? "true" : "false") << "\n";
     } else if (dynamic_cast<const NullptrExpr*>(&e)) {

@@ -64,6 +64,10 @@ std::string FunctionType::to_string() const {
         if (i > 0) ss << ", ";
         ss << params_[i]->to_string();
     }
+    if (is_variadic_) {
+        if (!params_.empty()) ss << ", ";
+        ss << "...";
+    }
     ss << ")";
     return ss.str();
 }
@@ -140,13 +144,15 @@ const ArrayType* TypeArena::get_array_type(const Type* elem, uint64_t count) {
     return ptr;
 }
 
-const FunctionType* TypeArena::get_function_type(const Type* ret, std::vector<const Type*> params) {
+const FunctionType* TypeArena::get_function_type(const Type* ret, std::vector<const Type*> params,
+                                                 bool is_variadic) {
     for (const auto& existing : fn_types_) {
-        if (existing->return_type() == ret && existing->params() == params) {
+        if (existing->return_type() == ret && existing->params() == params &&
+            existing->is_variadic() == is_variadic) {
             return existing.get();
         }
     }
-    auto created = std::make_unique<FunctionType>(ret, std::move(params));
+    auto created = std::make_unique<FunctionType>(ret, std::move(params), is_variadic);
     const FunctionType* ptr = created.get();
     fn_types_.push_back(std::move(created));
     return ptr;

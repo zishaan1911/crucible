@@ -22,7 +22,8 @@ Symbol* SymbolTable::declare(SymbolKind kind, const std::string& name, const Typ
     if (current.find(name) != current.end()) {
         return nullptr;
     }
-    auto sym = std::make_unique<Symbol>(Symbol{kind, name, type, decl_span, func_decl});
+    auto sym =
+        std::make_unique<Symbol>(Symbol{kind, name, type, decl_span, func_decl, false, {}});
     Symbol* ptr = sym.get();
     arena_.push_back(std::move(sym));
     current.emplace(name, ptr);

@@ -1,0 +1,16 @@
+#pragma once
+
+#include <cstdint>
+
+#define NULL 0
+
+extern "C" {
+void* malloc(size_t size);
+void* calloc(size_t count, size_t size);
+void* realloc(void* ptr, size_t size);
+void free(void* ptr);
+void exit(int status);
+int abs(int n);
+long long llabs(long long n);
+int atoi(const char* s);
+}

@@ -9,6 +9,7 @@ namespace {
 const char* opcode_name(Opcode op) {
     switch (op) {
         case Opcode::Alloca: return "alloca";
+        case Opcode::GlobalAddr: return "global_addr";
         case Opcode::Load: return "load";
         case Opcode::Store: return "store";
         case Opcode::Add: return "add";
@@ -99,6 +100,9 @@ void print_inst(const Instruction& inst, const IRFunction& fn, std::ostream& os)
             os << " " << ir_type_name(inst.type) << ", size " << inst.alloc_size << ", align "
                << inst.alloc_align;
             break;
+        case Opcode::GlobalAddr:
+            os << " @" << inst.symbol_name;
+            break;
         case Opcode::Load:
             os << " " << ir_type_name(inst.type) << ", ";
             if (!inst.operands.empty()) print_operand(inst.operands[0], os);
@@ -152,6 +156,16 @@ void print_inst(const Instruction& inst, const IRFunction& fn, std::ostream& os)
 }  // namespace
 
 void IRPrinter::print(const IRModule& mod, std::ostream& os) {
+    for (const auto& s : mod.strings) {
+        os << "@" << s.label << " = private constant c\"" << s.value << "\"\n";
+    }
+    for (const auto& g : mod.globals) {
+        os << "@" << g.name << " = global size " << g.size_bytes << ", align " << g.align_bytes
+           << (g.is_zero_init ? " zeroinit" : " initialized") << "\n";
+    }
+    if ((!mod.strings.empty() || !mod.globals.empty()) && !mod.functions.empty()) {
+        os << "\n";
+    }
     for (size_t i = 0; i < mod.functions.size(); ++i) {
         if (i > 0) os << "\n";
         print_function(mod.functions[i], os);

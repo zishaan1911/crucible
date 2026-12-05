@@ -238,6 +238,9 @@ bool Sema::analyze(TranslationUnit& tu) {
     for (const auto& al : tu.aliases) {
         register_alias(al);
     }
+    for (auto& gv : tu.globals) {
+        register_global(*gv);
+    }
     for (auto& fn : tu.functions) {
         register_function(*fn);
     }
@@ -247,6 +250,72 @@ bool Sema::analyze(TranslationUnit& tu) {
         }
     }
     return !diags_.has_errors();
+}
+
+void Sema::register_global(GlobalVarDecl& gv) {
+    const Type* var_type = nullptr;
+    if (auto* arr_expr = dynamic_cast<ArrayTypeExpr*>(gv.type.get())) {
+        if (!arr_expr->size.has_value()) {
+            auto* ilist = dynamic_cast<InitListExpr*>(gv.init.get());
+            if (!ilist || ilist->elements.empty()) {
+                diags_.error(gv.span, "unsized global array requires non-empty initializer list");
+                var_type = types_.error_type();
+            } else {
+                const Type* elem = resolve_type_expr(arr_expr->element.get());
+                var_type = types_.get_array_type(elem, ilist->elements.size());
+            }
+        } else {
+            var_type = resolve_type_expr(gv.type.get());
+        }
+    } else {
+        var_type = resolve_type_expr(gv.type.get());
+    }
+
+    if (var_type->is_void()) {
+        diags_.error(gv.type->span, "global variable cannot have type 'void'");
+        var_type = types_.error_type();
+    }
+    if (gv.init) {
+        if (auto* ilist = dynamic_cast<InitListExpr*>(gv.init.get())) {
+            if (auto* at = dynamic_cast<const ArrayType*>(var_type->unqualified())) {
+                if (ilist->elements.size() > at->count()) {
+                    diags_.error(ilist->span, "too many initializers for global array");
+                }
+                for (auto& el : ilist->elements) {
+                    const Type* et = analyze_expr(*el);
+                    if (!is_assignable(at->element_type(), et)) {
+                        diags_.error(el->span, "incompatible array element initializer");
+                    }
+                }
+                ilist->resolved_type = at;
+            } else if (ilist->elements.size() == 1) {
+                const Type* et = analyze_expr(*ilist->elements[0]);
+                if (!is_assignable(var_type, et)) {
+                    diags_.error(ilist->span, "incompatible global initializer");
+                }
+                ilist->resolved_type = var_type;
+            } else {
+                diags_.error(ilist->span, "excess elements in scalar global initializer");
+            }
+        } else {
+            const Type* it = analyze_expr(*gv.init);
+            if (!is_assignable(var_type, it)) {
+                diags_.error(gv.init->span,
+                             "cannot initialize global '" + gv.name + "' of type '" +
+                                 var_type->to_string() + "' with '" + it->to_string() + "'");
+            }
+        }
+    }
+
+    gv.mangled_name = gv.is_extern_c ? gv.name : ("_ZGV" + std::to_string(gv.name.size()) + gv.name);
+    Symbol* sym = symbols_.declare(SymbolKind::Variable, gv.name, var_type, gv.span);
+    if (!sym) {
+        diags_.error(gv.span, "redeclaration of global '" + gv.name + "'");
+        return;
+    }
+    sym->is_global = true;
+    sym->mangled_name = gv.mangled_name;
+    gv.resolved_symbol = sym;
 }
 
 void Sema::register_function(FunctionDecl& fn) {
@@ -272,7 +341,8 @@ void Sema::register_function(FunctionDecl& fn) {
         param_types.push_back(pt);
     }
 
-    const FunctionType* fn_type = types_.get_function_type(ret_type, std::move(param_types));
+    const FunctionType* fn_type =
+        types_.get_function_type(ret_type, std::move(param_types), fn.is_variadic);
     fn.resolved_type = fn_type;
     fn.mangled_name = make_mangled_name(fn);
 
@@ -368,13 +438,17 @@ void Sema::analyze_stmt(Stmt& stmt) {
         if (!ct->is_error() && !ct->is_scalar()) {
             diags_.error(w->cond->span, "condition in 'while' must be scalar/convertible to 'bool'");
         }
-        ++loop_depth_;
+        ++break_depth_;
+        ++continue_depth_;
         analyze_stmt(*w->body);
-        --loop_depth_;
+        --continue_depth_;
+        --break_depth_;
     } else if (auto* dw = dynamic_cast<DoWhileStmt*>(&stmt)) {
-        ++loop_depth_;
+        ++break_depth_;
+        ++continue_depth_;
         analyze_stmt(*dw->body);
-        --loop_depth_;
+        --continue_depth_;
+        --break_depth_;
         const Type* ct = analyze_expr(*dw->cond);
         if (!ct->is_error() && !ct->is_scalar()) {
             diags_.error(dw->cond->span,
@@ -394,16 +468,46 @@ void Sema::analyze_stmt(Stmt& stmt) {
         if (f->step) {
             analyze_expr(*f->step);
         }
-        ++loop_depth_;
+        ++break_depth_;
+        ++continue_depth_;
         analyze_stmt(*f->body);
-        --loop_depth_;
+        --continue_depth_;
+        --break_depth_;
         symbols_.pop_scope();
+    } else if (auto* sw = dynamic_cast<SwitchStmt*>(&stmt)) {
+        const Type* ct = analyze_expr(*sw->cond);
+        if (!ct->is_error() && !ct->is_integer()) {
+            diags_.error(sw->cond->span, "switch condition must have integer type");
+        }
+        std::vector<int64_t> seen_cases;
+        bool seen_default = false;
+        ++break_depth_;
+        symbols_.push_scope();
+        for (auto& c : sw->cases) {
+            if (c.value.has_value()) {
+                if (std::find(seen_cases.begin(), seen_cases.end(), *c.value) != seen_cases.end()) {
+                    diags_.error(c.span, "duplicate case value '" + std::to_string(*c.value) + "'");
+                } else {
+                    seen_cases.push_back(*c.value);
+                }
+            } else {
+                if (seen_default) {
+                    diags_.error(c.span, "multiple default labels in one switch");
+                }
+                seen_default = true;
+            }
+            for (auto& st : c.stmts) {
+                analyze_stmt(*st);
+            }
+        }
+        symbols_.pop_scope();
+        --break_depth_;
     } else if (auto* br = dynamic_cast<BreakStmt*>(&stmt)) {
-        if (loop_depth_ <= 0) {
-            diags_.error(br->span, "'break' statement not within a loop");
+        if (break_depth_ <= 0) {
+            diags_.error(br->span, "'break' statement not within a loop or switch");
         }
     } else if (auto* cn = dynamic_cast<ContinueStmt*>(&stmt)) {
-        if (loop_depth_ <= 0) {
+        if (continue_depth_ <= 0) {
             diags_.error(cn->span, "'continue' statement not within a loop");
         }
     } else if (auto* r = dynamic_cast<ReturnStmt*>(&stmt)) {
@@ -542,6 +646,10 @@ const Type* Sema::analyze_expr(Expr& expr) {
     }
     if (dynamic_cast<CharLiteralExpr*>(&expr)) {
         expr.resolved_type = types_.char_type();
+        return expr.resolved_type;
+    }
+    if (dynamic_cast<StringLiteralExpr*>(&expr)) {
+        expr.resolved_type = types_.get_pointer_type(types_.get_const_type(types_.char_type()));
         return expr.resolved_type;
     }
     if (dynamic_cast<BoolLiteralExpr*>(&expr)) {
@@ -987,15 +1095,18 @@ const Type* Sema::analyze_expr(Expr& expr) {
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
-        if (c->args.size() != fn_type->params().size()) {
+        bool too_few = c->args.size() < fn_type->params().size();
+        bool wrong_exact = !fn_type->is_variadic() && c->args.size() != fn_type->params().size();
+        if (too_few || wrong_exact) {
             diags_.error(c->span, "no matching function for call to '" + c->callee_name +
                                       "': expected " + std::to_string(fn_type->params().size()) +
-                                      " arguments, got " + std::to_string(c->args.size()));
+                                      (fn_type->is_variadic() ? "+" : "") + " arguments, got " +
+                                      std::to_string(c->args.size()));
             expr.resolved_type = types_.error_type();
             return expr.resolved_type;
         }
         if (!arg_error) {
-            for (size_t i = 0; i < c->args.size(); ++i) {
+            for (size_t i = 0; i < fn_type->params().size(); ++i) {
                 const Type* pt = fn_type->params()[i];
                 if (auto* ref = dynamic_cast<const ReferenceType*>(pt)) {
                     if (!can_bind_reference(ref, *c->args[i], arg_types[i])) {
@@ -1008,6 +1119,14 @@ const Type* Sema::analyze_expr(Expr& expr) {
                     diags_.error(c->args[i]->span,
                                  "cannot convert argument " + std::to_string(i + 1) + " from '" +
                                      arg_types[i]->to_string() + "' to '" + pt->to_string() + "'");
+                }
+            }
+            for (size_t i = fn_type->params().size(); i < c->args.size(); ++i) {
+                const Type* dt = decay_type(arg_types[i]);
+                if (!dt->is_scalar()) {
+                    diags_.error(c->args[i]->span,
+                                 "cannot pass non-scalar variadic argument of type '" +
+                                     arg_types[i]->to_string() + "'");
                 }
             }
         }

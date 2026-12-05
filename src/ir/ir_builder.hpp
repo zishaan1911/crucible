@@ -16,6 +16,10 @@ public:
 private:
     static IRType map_type(const Type* t);
 
+    std::string intern_string(const std::string& val);
+    void build_global(const GlobalVarDecl& gv, IRModule& mod);
+    bool eval_const_scalar(const Expr* e, const Type* target_type, std::vector<uint8_t>& out_bytes,
+                           std::string& out_str_label);
     void build_function(const FunctionDecl& fn_decl);
     void lower_stmt(const Stmt& stmt);
     Operand lower_expr(const Expr& expr);
@@ -35,16 +39,14 @@ private:
     Operand emit_ptr_offset(Operand base_ptr, Operand index, const Type* index_type,
                             int64_t elem_size, bool negate);
 
-    struct LoopTargets {
-        uint32_t continue_bb;
-        uint32_t break_bb;
-    };
-
+    IRModule* cur_mod_ = nullptr;
     IRFunction* cur_fn_ = nullptr;
     uint32_t cur_bb_ = 0;
     const Type* cur_ret_ast_type_ = nullptr;
     std::unordered_map<const Symbol*, uint32_t> local_allocas_;  // Symbol* -> ptr vreg id
-    std::vector<LoopTargets> loop_stack_;
+    std::unordered_map<std::string, std::string> string_pool_;
+    std::vector<uint32_t> break_stack_;
+    std::vector<uint32_t> continue_stack_;
 };
 
 }  // namespace cppc

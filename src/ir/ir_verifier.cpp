@@ -210,6 +210,12 @@ bool IRVerifier::verify_function(const IRFunction& fn, std::string* err_out) {
                         return fail(err_out, "invalid alloca in @" + fn.name);
                     }
                     break;
+                case Opcode::GlobalAddr:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::Ptr ||
+                        inst.symbol_name.empty()) {
+                        return fail(err_out, "invalid global_addr in @" + fn.name);
+                    }
+                    break;
                 case Opcode::Load:
                     if (inst.dst_vreg < 0 || inst.operands.size() != 1 ||
                         inst.operands[0].type != IRType::Ptr) {

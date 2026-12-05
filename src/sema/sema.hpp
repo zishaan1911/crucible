@@ -26,6 +26,7 @@ private:
     bool is_modifiable_lvalue(const Expr* e) const;
 
     void register_alias(const TypeAliasDecl& al);
+    void register_global(GlobalVarDecl& gv);
     void register_function(FunctionDecl& fn);
     void analyze_function(FunctionDecl& fn);
 
@@ -42,7 +43,8 @@ private:
 
     const Type* current_return_type_ = nullptr;
     std::string current_function_name_;
-    int loop_depth_ = 0;
+    int break_depth_ = 0;
+    int continue_depth_ = 0;
 };
 
 }  // namespace cppc
