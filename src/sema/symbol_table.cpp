@@ -23,7 +23,7 @@ Symbol* SymbolTable::declare(SymbolKind kind, const std::string& name, const Typ
         return nullptr;
     }
     auto sym =
-        std::make_unique<Symbol>(Symbol{kind, name, type, decl_span, func_decl, false, {}});
+        std::make_unique<Symbol>(Symbol{kind, name, type, decl_span, func_decl, false, {}, 0});
     Symbol* ptr = sym.get();
     arena_.push_back(std::move(sym));
     current.emplace(name, ptr);
@@ -31,13 +31,28 @@ Symbol* SymbolTable::declare(SymbolKind kind, const std::string& name, const Typ
 }
 
 Symbol* SymbolTable::lookup(const std::string& name) const {
-    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-        auto found = it->find(name);
-        if (found != it->end()) {
+    return lookup_above(name, 0);
+}
+
+Symbol* SymbolTable::lookup_above(const std::string& name, size_t min_index) const {
+    for (size_t i = scopes_.size(); i > min_index; --i) {
+        const auto& scope = scopes_[i - 1];
+        auto found = scope.find(name);
+        if (found != scope.end()) {
             return found->second;
         }
     }
     return nullptr;
+}
+
+std::unordered_map<std::string, Symbol*> SymbolTable::collect_locals(size_t min_index) const {
+    std::unordered_map<std::string, Symbol*> result;
+    for (size_t i = min_index; i < scopes_.size(); ++i) {
+        for (const auto& [name, sym] : scopes_[i]) {
+            result[name] = sym;
+        }
+    }
+    return result;
 }
 
 Symbol* SymbolTable::lookup_current_scope(const std::string& name) const {
