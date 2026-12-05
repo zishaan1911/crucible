@@ -1992,7 +1992,7 @@ std::unique_ptr<Expr> Parser::parse_primary_expr() {
     if (match(TokenKind::KwThis)) {
         return std::make_unique<ThisExpr>(tok.span);
     }
-    if ((check(TokenKind::Identifier) || check(TokenKind::ColonColon)) && starts_type()) {
+    if (starts_type()) {
         auto saved = save();
         auto cp = diags_.checkpoint();
         auto t = parse_base_type();
