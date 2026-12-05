@@ -40,6 +40,8 @@ private:
     NamespaceScope* get_or_create_child_ns(NamespaceScope* parent, const std::string& name);
     NamespaceScope* resolve_namespace_path(const std::vector<std::string>& parts,
                                            bool is_global_qualified, SourceSpan err_span);
+    NamespaceScope* find_qualified_namespace(const std::vector<std::string>& ns_parts,
+                                             bool is_global_qualified) const;
     Symbol* lookup_symbol(const std::vector<std::string>& ns_parts, bool is_global_qualified,
                           const std::string& name);
     std::vector<FunctionDecl*> collect_overload_candidates(
