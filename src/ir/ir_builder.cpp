@@ -2,6 +2,7 @@
 #include "sema/symbol_table.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace cppc {
 
@@ -36,8 +37,150 @@ Operand IRBuilder::zero_const(IRType t) {
     return Operand::const_int(0, t);
 }
 
+std::string IRBuilder::intern_string(const std::string& val) {
+    auto it = string_pool_.find(val);
+    if (it != string_pool_.end()) {
+        return it->second;
+    }
+    std::string label = ".Lstr_" + std::to_string(cur_mod_->strings.size());
+    cur_mod_->strings.push_back(IRStringLiteral{label, val});
+    string_pool_.emplace(val, label);
+    return label;
+}
+
+bool IRBuilder::eval_const_scalar(const Expr* e, const Type* target_type,
+                                  std::vector<uint8_t>& out_bytes, std::string& out_str_label) {
+    if (!e || !target_type) return false;
+    const Type* t = target_type->unqualified();
+    uint32_t sz = t->size_bytes();
+
+    if (auto* sl = dynamic_cast<const StringLiteralExpr*>(e)) {
+        if (t->is_pointer()) {
+            out_str_label = intern_string(sl->value);
+            return true;
+        }
+        return false;
+    }
+    if (dynamic_cast<const NullptrExpr*>(e)) {
+        out_bytes.assign(8, 0);
+        return true;
+    }
+
+    auto append_int = [&](int64_t v) {
+        for (uint32_t b = 0; b < sz; ++b) {
+            out_bytes.push_back(static_cast<uint8_t>((static_cast<uint64_t>(v) >> (b * 8)) & 0xFF));
+        }
+    };
+    auto append_double = [&](double d) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, 8);
+        for (uint32_t b = 0; b < 8; ++b) {
+            out_bytes.push_back(static_cast<uint8_t>((bits >> (b * 8)) & 0xFF));
+        }
+    };
+
+    if (auto* il = dynamic_cast<const IntLiteralExpr*>(e)) {
+        if (t->is_floating()) append_double(static_cast<double>(il->value));
+        else if (t->is_bool()) append_int(il->value ? 1 : 0);
+        else append_int(static_cast<int64_t>(il->value));
+        return true;
+    }
+    if (auto* cl = dynamic_cast<const CharLiteralExpr*>(e)) {
+        if (t->is_floating()) append_double(static_cast<double>(cl->value));
+        else append_int(static_cast<int64_t>(cl->value));
+        return true;
+    }
+    if (auto* bl = dynamic_cast<const BoolLiteralExpr*>(e)) {
+        if (t->is_floating()) append_double(bl->value ? 1.0 : 0.0);
+        else append_int(bl->value ? 1 : 0);
+        return true;
+    }
+    if (auto* fl = dynamic_cast<const FloatLiteralExpr*>(e)) {
+        if (t->is_floating()) append_double(fl->value);
+        else append_int(static_cast<int64_t>(fl->value));
+        return true;
+    }
+    if (auto* u = dynamic_cast<const UnaryExpr*>(e)) {
+        if (u->op == UnaryOp::Neg || u->op == UnaryOp::Pos) {
+            if (auto* il = dynamic_cast<const IntLiteralExpr*>(u->operand.get())) {
+                int64_t v = static_cast<int64_t>(il->value);
+                if (u->op == UnaryOp::Neg) v = -v;
+                if (t->is_floating()) append_double(static_cast<double>(v));
+                else append_int(v);
+                return true;
+            }
+            if (auto* fl = dynamic_cast<const FloatLiteralExpr*>(u->operand.get())) {
+                double d = (u->op == UnaryOp::Neg) ? -fl->value : fl->value;
+                if (t->is_floating()) append_double(d);
+                else append_int(static_cast<int64_t>(d));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void IRBuilder::build_global(const GlobalVarDecl& gv, IRModule& mod) {
+    if (!gv.resolved_symbol) return;
+    const Type* vt = gv.resolved_symbol->type->unqualified();
+    IRGlobal ig;
+    ig.name = gv.mangled_name;
+    ig.size_bytes = std::max<uint32_t>(vt->size_bytes(), 1);
+    ig.align_bytes = std::max<uint32_t>(vt->align_bytes(), 1);
+    ig.is_zero_init = true;
+
+    if (gv.init) {
+        if (auto* at = dynamic_cast<const ArrayType*>(vt)) {
+            if (auto* ilist = dynamic_cast<const InitListExpr*>(gv.init.get())) {
+                ig.is_zero_init = false;
+                uint32_t elem_sz = at->element_type()->size_bytes();
+                for (uint64_t idx = 0; idx < at->count(); ++idx) {
+                    if (idx < ilist->elements.size()) {
+                        std::string unused_lbl;
+                        if (!eval_const_scalar(ilist->elements[idx].get(), at->element_type(),
+                                               ig.init_bytes, unused_lbl)) {
+                            ig.init_bytes.insert(ig.init_bytes.end(), elem_sz, 0);
+                        }
+                    } else {
+                        ig.init_bytes.insert(ig.init_bytes.end(), elem_sz, 0);
+                    }
+                }
+            }
+        } else {
+            const Expr* init_e = gv.init.get();
+            if (auto* ilist = dynamic_cast<const InitListExpr*>(init_e)) {
+                if (!ilist->elements.empty()) init_e = ilist->elements[0].get();
+            }
+            std::string str_lbl;
+            std::vector<uint8_t> bytes;
+            if (eval_const_scalar(init_e, vt, bytes, str_lbl)) {
+                if (!str_lbl.empty()) {
+                    ig.is_zero_init = false;
+                    ig.init_str_label = str_lbl;
+                } else {
+                    bool all_zero = std::all_of(bytes.begin(), bytes.end(),
+                                                [](uint8_t b) { return b == 0; });
+                    if (!all_zero) {
+                        ig.is_zero_init = false;
+                        ig.init_bytes = std::move(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    mod.globals.push_back(std::move(ig));
+}
+
 IRModule IRBuilder::build(const TranslationUnit& tu) {
     IRModule mod;
+    cur_mod_ = &mod;
+    string_pool_.clear();
+
+    for (const auto& gv : tu.globals) {
+        build_global(*gv, mod);
+    }
+
     std::unordered_map<std::string, const FunctionDecl*> unique_fns;
     std::vector<std::string> order;
     for (const auto& fn : tu.functions) {
@@ -56,6 +199,7 @@ IRModule IRBuilder::build(const TranslationUnit& tu) {
         build_function(*unique_fns[name]);
     }
     cur_fn_ = nullptr;
+    cur_mod_ = nullptr;
     return mod;
 }
 
@@ -187,7 +331,8 @@ Operand IRBuilder::emit_ptr_offset(Operand base_ptr, Operand index, const Type* 
 
 void IRBuilder::build_function(const FunctionDecl& fn_decl) {
     local_allocas_.clear();
-    loop_stack_.clear();
+    break_stack_.clear();
+    continue_stack_.clear();
 
     const auto* fn_type = dynamic_cast<const FunctionType*>(fn_decl.resolved_type);
     cur_ret_ast_type_ = fn_type->return_type();
@@ -382,11 +527,13 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
         Operand cond = to_bool(lower_expr(*w->cond));
         emit_cond_br(cond, body_bb, end_bb);
 
-        loop_stack_.push_back(LoopTargets{cond_bb, end_bb});
+        break_stack_.push_back(end_bb);
+        continue_stack_.push_back(cond_bb);
         cur_bb_ = body_bb;
         lower_stmt(*w->body);
         if (!current_block_terminated()) emit_br(cond_bb);
-        loop_stack_.pop_back();
+        continue_stack_.pop_back();
+        break_stack_.pop_back();
 
         cur_bb_ = end_bb;
         return;
@@ -397,11 +544,13 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
         uint32_t end_bb = cur_fn_->add_block("do.end");
 
         emit_br(body_bb);
-        loop_stack_.push_back(LoopTargets{cond_bb, end_bb});
+        break_stack_.push_back(end_bb);
+        continue_stack_.push_back(cond_bb);
         cur_bb_ = body_bb;
         lower_stmt(*dw->body);
         if (!current_block_terminated()) emit_br(cond_bb);
-        loop_stack_.pop_back();
+        continue_stack_.pop_back();
+        break_stack_.pop_back();
 
         cur_bb_ = cond_bb;
         Operand cond = to_bool(lower_expr(*dw->cond));
@@ -425,11 +574,13 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
             emit_br(body_bb);
         }
 
-        loop_stack_.push_back(LoopTargets{step_bb, end_bb});
+        break_stack_.push_back(end_bb);
+        continue_stack_.push_back(step_bb);
         cur_bb_ = body_bb;
         lower_stmt(*f->body);
         if (!current_block_terminated()) emit_br(step_bb);
-        loop_stack_.pop_back();
+        continue_stack_.pop_back();
+        break_stack_.pop_back();
 
         cur_bb_ = step_bb;
         if (f->step) lower_expr(*f->step);
@@ -438,12 +589,61 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
         cur_bb_ = end_bb;
         return;
     }
+    if (auto* sw = dynamic_cast<const SwitchStmt*>(&stmt)) {
+        Operand cond_raw = lower_expr(*sw->cond);
+        Operand cond_val =
+            coerce_ir(cond_raw, sw->cond->resolved_type ? sw->cond->resolved_type->is_signed() : true,
+                      IRType::I64);
+        if (sw->cases.empty()) {
+            return;
+        }
+        std::vector<uint32_t> case_bbs;
+        case_bbs.reserve(sw->cases.size());
+        int32_t default_idx = -1;
+        for (size_t k = 0; k < sw->cases.size(); ++k) {
+            if (sw->cases[k].value.has_value()) {
+                case_bbs.push_back(cur_fn_->add_block("sw.case"));
+            } else {
+                default_idx = static_cast<int32_t>(k);
+                case_bbs.push_back(cur_fn_->add_block("sw.default"));
+            }
+        }
+        uint32_t end_bb = cur_fn_->add_block("sw.end");
+        uint32_t default_target = (default_idx >= 0) ? case_bbs[default_idx] : end_bb;
+
+        for (size_t k = 0; k < sw->cases.size(); ++k) {
+            if (!sw->cases[k].value.has_value()) continue;
+            Operand cmp = emit_binary(Opcode::ICmpEq, IRType::I1, cond_val,
+                                      Operand::const_int(*sw->cases[k].value, IRType::I64));
+            uint32_t next_disp = cur_fn_->add_block("sw.disp");
+            emit_cond_br(cmp, case_bbs[k], next_disp);
+            cur_bb_ = next_disp;
+        }
+        emit_br(default_target);
+
+        break_stack_.push_back(end_bb);
+        for (size_t k = 0; k < sw->cases.size(); ++k) {
+            cur_bb_ = case_bbs[k];
+            for (const auto& st : sw->cases[k].stmts) {
+                if (current_block_terminated()) break;
+                lower_stmt(*st);
+            }
+            if (!current_block_terminated()) {
+                uint32_t fallthrough = (k + 1 < sw->cases.size()) ? case_bbs[k + 1] : end_bb;
+                emit_br(fallthrough);
+            }
+        }
+        break_stack_.pop_back();
+
+        cur_bb_ = end_bb;
+        return;
+    }
     if (dynamic_cast<const BreakStmt*>(&stmt)) {
-        if (!loop_stack_.empty()) emit_br(loop_stack_.back().break_bb);
+        if (!break_stack_.empty()) emit_br(break_stack_.back());
         return;
     }
     if (dynamic_cast<const ContinueStmt*>(&stmt)) {
-        if (!loop_stack_.empty()) emit_br(loop_stack_.back().continue_bb);
+        if (!continue_stack_.empty()) emit_br(continue_stack_.back());
         return;
     }
     if (auto* r = dynamic_cast<const ReturnStmt*>(&stmt)) {
@@ -465,6 +665,16 @@ void IRBuilder::lower_stmt(const Stmt& stmt) {
 
 Operand IRBuilder::lower_lvalue_addr(const Expr& expr) {
     if (auto* id = dynamic_cast<const IdentifierExpr*>(&expr)) {
+        if (id->resolved_symbol && id->resolved_symbol->is_global) {
+            uint32_t dst = cur_fn_->new_vreg();
+            Instruction ga;
+            ga.op = Opcode::GlobalAddr;
+            ga.type = IRType::Ptr;
+            ga.dst_vreg = static_cast<int32_t>(dst);
+            ga.symbol_name = id->resolved_symbol->mangled_name;
+            emit(std::move(ga));
+            return Operand::vreg(dst, IRType::Ptr);
+        }
         auto it = local_allocas_.find(id->resolved_symbol);
         if (it != local_allocas_.end()) {
             Operand alloca_ptr = Operand::vreg(it->second, IRType::Ptr);
@@ -566,6 +776,17 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
     }
     if (auto* cl = dynamic_cast<const CharLiteralExpr*>(&expr)) {
         return Operand::const_int(static_cast<int64_t>(cl->value), IRType::I8);
+    }
+    if (auto* sl = dynamic_cast<const StringLiteralExpr*>(&expr)) {
+        std::string label = intern_string(sl->value);
+        uint32_t dst = cur_fn_->new_vreg();
+        Instruction ga;
+        ga.op = Opcode::GlobalAddr;
+        ga.type = IRType::Ptr;
+        ga.dst_vreg = static_cast<int32_t>(dst);
+        ga.symbol_name = label;
+        emit(std::move(ga));
+        return Operand::vreg(dst, IRType::Ptr);
     }
     if (auto* bl = dynamic_cast<const BoolLiteralExpr*>(&expr)) {
         return Operand::const_bool(bl->value);
@@ -1004,6 +1225,7 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
         call.op = Opcode::Call;
         call.type = ret_t;
         call.callee_name = c->resolved_callee ? c->resolved_callee->mangled_name : c->callee_name;
+        call.is_variadic = fn_type && fn_type->is_variadic();
         for (size_t i = 0; i < c->args.size(); ++i) {
             if (fn_type && i < fn_type->params().size() && fn_type->params()[i]->is_reference()) {
                 Operand addr = lower_lvalue_addr(*c->args[i]);
@@ -1027,6 +1249,14 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
                 Operand av = lower_expr(*c->args[i]);
                 if (fn_type && i < fn_type->params().size()) {
                     av = coerce_to(av, c->args[i]->resolved_type, fn_type->params()[i]);
+                } else if (fn_type && fn_type->is_variadic()) {
+                    // C variadic default argument promotion: small ints -> i32
+                    if (av.type == IRType::I1 || av.type == IRType::I8 || av.type == IRType::I16) {
+                        bool src_signed = c->args[i]->resolved_type
+                                              ? c->args[i]->resolved_type->is_signed()
+                                              : true;
+                        av = coerce_ir(av, src_signed, IRType::I32);
+                    }
                 }
                 call.operands.push_back(av);
             }
