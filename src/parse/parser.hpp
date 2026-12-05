@@ -39,9 +39,12 @@ private:
     std::unique_ptr<TypeExpr> parse_type_id();
 
     void parse_top_level_into(TranslationUnit& tu, bool is_extern_c);
+    void parse_func_or_global_into(TranslationUnit& tu, bool is_extern_c);
     std::optional<TypeAliasDecl> parse_typedef_decl();
     std::optional<TypeAliasDecl> parse_using_alias_decl();
-    std::unique_ptr<FunctionDecl> parse_function_decl(bool is_extern_c);
+    std::unique_ptr<FunctionDecl> parse_function_rest(
+        SourceSpan start_span, std::unique_ptr<TypeExpr> ret_type, std::string name,
+        bool is_extern_c);
 
     std::unique_ptr<BlockStmt> parse_block();
     std::unique_ptr<Stmt> parse_stmt();
@@ -50,6 +53,7 @@ private:
     std::unique_ptr<Stmt> parse_while_stmt();
     std::unique_ptr<Stmt> parse_do_while_stmt();
     std::unique_ptr<Stmt> parse_for_stmt();
+    std::unique_ptr<Stmt> parse_switch_stmt();
     std::unique_ptr<Stmt> parse_return_stmt();
 
     // Expressions (Pratt / precedence climbing)
