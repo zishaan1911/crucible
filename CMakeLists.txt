@@ -19,8 +19,10 @@ add_library(cppc_lib STATIC
     src/sema/sema.cpp
     src/ir/ir.cpp
     src/ir/ir_builder.cpp
+    src/ir/ir_optimizer.cpp
     src/ir/ir_printer.cpp
     src/ir/ir_verifier.cpp
+    src/codegen/regalloc.cpp
     src/codegen/x64_emitter.cpp
     src/codegen/driver.cpp
 )
