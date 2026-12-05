@@ -68,6 +68,19 @@ std::string Mangler::mangle_type(const Type* type) {
             auto* at = static_cast<const ArrayType*>(type);
             return "A" + std::to_string(at->count()) + "_" + mangle_type(at->element_type());
         }
+        case TypeKind::Enum: {
+            auto* et = static_cast<const EnumType*>(type);
+            if (et->ns_path().empty()) {
+                return encode_len_name(et->name());
+            }
+            std::ostringstream ss;
+            ss << "N";
+            for (const auto& ns : et->ns_path()) {
+                ss << encode_len_name(ns);
+            }
+            ss << encode_len_name(et->name()) << "E";
+            return ss.str();
+        }
         case TypeKind::Struct: {
             auto* st = static_cast<const StructType*>(type);
             if (st->ns_path().empty()) {
