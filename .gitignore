@@ -1,0 +1,12 @@
+build/
+*.exe
+*.o
+*.obj
+*.a
+*.pdb
+*.ilk
+.vs/
+.vscode/
+.cache/
+compile_commands.json
+CMakeUserPresets.json
