@@ -226,12 +226,15 @@ bool IRVerifier::verify_function(const IRFunction& fn, std::string* err_out) {
                 case Opcode::Sub:
                 case Opcode::Mul:
                 case Opcode::SDiv:
+                case Opcode::UDiv:
                 case Opcode::SRem:
+                case Opcode::URem:
                 case Opcode::And:
                 case Opcode::Or:
                 case Opcode::Xor:
                 case Opcode::Shl:
                 case Opcode::AShr:
+                case Opcode::LShr:
                     if (inst.dst_vreg < 0 || inst.operands.size() != 2 ||
                         inst.operands[0].type != inst.type || inst.operands[1].type != inst.type ||
                         !is_int_type(inst.type)) {
@@ -245,16 +248,55 @@ bool IRVerifier::verify_function(const IRFunction& fn, std::string* err_out) {
                         return fail(err_out, "invalid unary int op in @" + fn.name);
                     }
                     break;
+                case Opcode::FAdd:
+                case Opcode::FSub:
+                case Opcode::FMul:
+                case Opcode::FDiv:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::F64 ||
+                        inst.operands.size() != 2 || inst.operands[0].type != IRType::F64 ||
+                        inst.operands[1].type != IRType::F64) {
+                        return fail(err_out, "invalid f64 binary op in @" + fn.name);
+                    }
+                    break;
+                case Opcode::FNeg:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::F64 ||
+                        inst.operands.size() != 1 || inst.operands[0].type != IRType::F64) {
+                        return fail(err_out, "invalid fneg in @" + fn.name);
+                    }
+                    break;
                 case Opcode::ICmpEq:
                 case Opcode::ICmpNe:
                 case Opcode::ICmpSLt:
                 case Opcode::ICmpSLe:
                 case Opcode::ICmpSGt:
                 case Opcode::ICmpSGe:
+                case Opcode::ICmpULt:
+                case Opcode::ICmpULe:
+                case Opcode::ICmpUGt:
+                case Opcode::ICmpUGe:
                     if (inst.dst_vreg < 0 || inst.type != IRType::I1 ||
                         inst.operands.size() != 2 ||
                         inst.operands[0].type != inst.operands[1].type) {
                         return fail(err_out, "invalid icmp in @" + fn.name);
+                    }
+                    break;
+                case Opcode::FCmpEq:
+                case Opcode::FCmpNe:
+                case Opcode::FCmpLt:
+                case Opcode::FCmpLe:
+                case Opcode::FCmpGt:
+                case Opcode::FCmpGe:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::I1 ||
+                        inst.operands.size() != 2 || inst.operands[0].type != IRType::F64 ||
+                        inst.operands[1].type != IRType::F64) {
+                        return fail(err_out, "invalid fcmp in @" + fn.name);
+                    }
+                    break;
+                case Opcode::PtrAdd:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::Ptr ||
+                        inst.operands.size() != 2 || inst.operands[0].type != IRType::Ptr ||
+                        inst.operands[1].type != IRType::I64) {
+                        return fail(err_out, "invalid ptradd in @" + fn.name);
                     }
                     break;
                 case Opcode::ZExt:
@@ -267,8 +309,42 @@ bool IRVerifier::verify_function(const IRFunction& fn, std::string* err_out) {
                     break;
                 case Opcode::IntToBool:
                     if (inst.dst_vreg < 0 || inst.type != IRType::I1 ||
-                        inst.operands.size() != 1 || !is_int_type(inst.operands[0].type)) {
+                        inst.operands.size() != 1 ||
+                        (!is_int_type(inst.operands[0].type) &&
+                         inst.operands[0].type != IRType::Ptr)) {
                         return fail(err_out, "invalid int_to_bool in @" + fn.name);
+                    }
+                    break;
+                case Opcode::SIToFP:
+                case Opcode::UIToFP:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::F64 ||
+                        inst.operands.size() != 1 || !is_int_type(inst.operands[0].type)) {
+                        return fail(err_out, "invalid int-to-float cast in @" + fn.name);
+                    }
+                    break;
+                case Opcode::FPToSI:
+                case Opcode::FPToUI:
+                    if (inst.dst_vreg < 0 || !is_int_type(inst.type) ||
+                        inst.operands.size() != 1 || inst.operands[0].type != IRType::F64) {
+                        return fail(err_out, "invalid float-to-int cast in @" + fn.name);
+                    }
+                    break;
+                case Opcode::FloatToBool:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::I1 ||
+                        inst.operands.size() != 1 || inst.operands[0].type != IRType::F64) {
+                        return fail(err_out, "invalid float_to_bool in @" + fn.name);
+                    }
+                    break;
+                case Opcode::PtrToInt:
+                    if (inst.dst_vreg < 0 || !is_int_type(inst.type) ||
+                        inst.operands.size() != 1 || inst.operands[0].type != IRType::Ptr) {
+                        return fail(err_out, "invalid ptrtoint in @" + fn.name);
+                    }
+                    break;
+                case Opcode::IntToPtr:
+                    if (inst.dst_vreg < 0 || inst.type != IRType::Ptr ||
+                        inst.operands.size() != 1 || !is_int_type(inst.operands[0].type)) {
+                        return fail(err_out, "invalid inttoptr in @" + fn.name);
                     }
                     break;
                 case Opcode::Call:
