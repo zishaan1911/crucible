@@ -1502,16 +1502,16 @@ std::string Parser::parse_operator_name() {
         case TokenKind::Star: advance(); return "operator*";
         case TokenKind::Slash: advance(); return "operator/";
         case TokenKind::Percent: advance(); return "operator%";
-        case TokenKind::Equal: advance(); return "operator==";
-        case TokenKind::NotEqual: advance(); return "operator!=";
+        case TokenKind::EqEq: advance(); return "operator==";
+        case TokenKind::BangEq: advance(); return "operator!=";
         case TokenKind::Less: advance(); return "operator<";
-        case TokenKind::LessEqual: advance(); return "operator<=";
+        case TokenKind::LessEq: advance(); return "operator<=";
         case TokenKind::Greater: advance(); return "operator>";
-        case TokenKind::GreaterEqual: advance(); return "operator>=";
-        case TokenKind::ShiftLeft: advance(); return "operator<<";
-        case TokenKind::ShiftRight: advance(); return "operator>>";
-        case TokenKind::PlusAssign: advance(); return "operator+=";
-        case TokenKind::MinusAssign: advance(); return "operator-=";
+        case TokenKind::GreaterEq: advance(); return "operator>=";
+        case TokenKind::LessLess: advance(); return "operator<<";
+        case TokenKind::GreaterGreater: advance(); return "operator>>";
+        case TokenKind::PlusEq: advance(); return "operator+=";
+        case TokenKind::MinusEq: advance(); return "operator-=";
         case TokenKind::Assign: advance(); return "operator=";
         case TokenKind::LBracket:
             advance();
