@@ -6,6 +6,29 @@ namespace cppc {
 
 namespace {
 
+std::unique_ptr<TypeExpr> clone_type_expr(const TypeExpr* t) {
+    if (!t) return nullptr;
+    if (auto* b = dynamic_cast<const BuiltinTypeExpr*>(t)) {
+        return std::make_unique<BuiltinTypeExpr>(b->span, b->kind);
+    }
+    if (auto* n = dynamic_cast<const NamedTypeExpr*>(t)) {
+        return std::make_unique<NamedTypeExpr>(n->span, n->name);
+    }
+    if (auto* q = dynamic_cast<const QualTypeExpr*>(t)) {
+        return std::make_unique<QualTypeExpr>(q->span, q->is_const, clone_type_expr(q->inner.get()));
+    }
+    if (auto* p = dynamic_cast<const PointerTypeExpr*>(t)) {
+        return std::make_unique<PointerTypeExpr>(p->span, clone_type_expr(p->pointee.get()));
+    }
+    if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(t)) {
+        return std::make_unique<ReferenceTypeExpr>(r->span, clone_type_expr(r->pointee.get()));
+    }
+    if (auto* a = dynamic_cast<const ArrayTypeExpr*>(t)) {
+        return std::make_unique<ArrayTypeExpr>(a->span, clone_type_expr(a->element.get()), a->size);
+    }
+    return nullptr;
+}
+
 int get_binary_precedence(TokenKind k) {
     switch (k) {
         case TokenKind::Comma:
@@ -113,6 +136,33 @@ std::optional<BinaryOp> token_to_binary_op(TokenKind k) {
     }
 }
 
+bool can_start_unary_expr(TokenKind k) {
+    switch (k) {
+        case TokenKind::IntLiteral:
+        case TokenKind::FloatLiteral:
+        case TokenKind::CharLiteral:
+        case TokenKind::StringLiteral:
+        case TokenKind::Identifier:
+        case TokenKind::KwTrue:
+        case TokenKind::KwFalse:
+        case TokenKind::KwNullptr:
+        case TokenKind::KwSizeof:
+        case TokenKind::KwStaticCast:
+        case TokenKind::LParen:
+        case TokenKind::Plus:
+        case TokenKind::Minus:
+        case TokenKind::Bang:
+        case TokenKind::Tilde:
+        case TokenKind::PlusPlus:
+        case TokenKind::MinusMinus:
+        case TokenKind::Star:
+        case TokenKind::Amp:
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace
 
 Parser::Parser(std::vector<Token> tokens, DiagnosticEngine& diags)
@@ -175,7 +225,8 @@ void Parser::synchronize_top_level() {
         if (previous().kind == TokenKind::Semicolon || previous().kind == TokenKind::RBrace) {
             return;
         }
-        if (starts_type() || check(TokenKind::KwExtern)) {
+        if (starts_type() || check(TokenKind::KwExtern) || check(TokenKind::KwTypedef) ||
+            check(TokenKind::KwUsing)) {
             return;
         }
         advance();
@@ -196,41 +247,189 @@ void Parser::synchronize_stmt() {
             case TokenKind::KwReturn:
             case TokenKind::KwBreak:
             case TokenKind::KwContinue:
-            case TokenKind::KwInt:
-            case TokenKind::KwBool:
-            case TokenKind::KwVoid:
+            case TokenKind::KwTypedef:
+            case TokenKind::KwUsing:
                 return;
             default:
+                if (starts_type()) return;
                 advance();
                 break;
         }
     }
 }
 
-bool Parser::starts_type() const {
-    switch (peek().kind) {
+bool Parser::starts_type(size_t offset) const {
+    const Token& tok = peek(offset);
+    switch (tok.kind) {
+        case TokenKind::KwConst:
         case TokenKind::KwVoid:
         case TokenKind::KwBool:
+        case TokenKind::KwChar:
+        case TokenKind::KwShort:
         case TokenKind::KwInt:
+        case TokenKind::KwLong:
+        case TokenKind::KwSigned:
+        case TokenKind::KwUnsigned:
+        case TokenKind::KwDouble:
             return true;
+        case TokenKind::Identifier:
+            return known_type_names_.count(tok.lexeme) > 0;
         default:
             return false;
     }
 }
 
-std::unique_ptr<TypeExpr> Parser::parse_type() {
-    const Token& tok = peek();
-    if (match(TokenKind::KwVoid)) {
-        return std::make_unique<BuiltinTypeExpr>(tok.span, BuiltinTypeExpr::Kind::Void);
+std::unique_ptr<TypeExpr> Parser::parse_base_type() {
+    SourceSpan start_span = peek().span;
+    bool is_const = false;
+    bool seen_signed = false;
+    bool seen_unsigned = false;
+    bool seen_short = false;
+    int long_count = 0;
+    bool seen_char = false;
+    bool seen_int = false;
+    bool seen_void = false;
+    bool seen_bool = false;
+    bool seen_double = false;
+    std::string alias_name;
+
+    bool any = false;
+    while (!at_end()) {
+        if (match(TokenKind::KwConst)) {
+            is_const = true;
+            any = true;
+        } else if (match(TokenKind::KwSigned)) {
+            seen_signed = true;
+            any = true;
+        } else if (match(TokenKind::KwUnsigned)) {
+            seen_unsigned = true;
+            any = true;
+        } else if (match(TokenKind::KwShort)) {
+            seen_short = true;
+            any = true;
+        } else if (match(TokenKind::KwLong)) {
+            ++long_count;
+            any = true;
+        } else if (match(TokenKind::KwChar)) {
+            seen_char = true;
+            any = true;
+        } else if (match(TokenKind::KwInt)) {
+            seen_int = true;
+            any = true;
+        } else if (match(TokenKind::KwVoid) && !any) {
+            seen_void = true;
+            any = true;
+            break;
+        } else if (match(TokenKind::KwBool) && !any) {
+            seen_bool = true;
+            any = true;
+            break;
+        } else if (match(TokenKind::KwDouble)) {
+            seen_double = true;
+            any = true;
+            break;
+        } else if (!seen_void && !seen_bool && !seen_double && !seen_char && !seen_int &&
+                   !seen_short && long_count == 0 && !seen_signed && !seen_unsigned &&
+                   check(TokenKind::Identifier) && known_type_names_.count(peek().lexeme) > 0) {
+            alias_name = advance().lexeme;
+            any = true;
+            break;
+        } else {
+            break;
+        }
     }
-    if (match(TokenKind::KwBool)) {
-        return std::make_unique<BuiltinTypeExpr>(tok.span, BuiltinTypeExpr::Kind::Bool);
+
+    // Trailing const (e.g., "int const" or "MyType const")
+    while (match(TokenKind::KwConst)) {
+        is_const = true;
     }
-    if (match(TokenKind::KwInt)) {
-        return std::make_unique<BuiltinTypeExpr>(tok.span, BuiltinTypeExpr::Kind::Int);
+
+    if (!any) {
+        diags_.error(peek().span,
+                     std::string("expected type specifier, got ") + token_kind_name(peek().kind));
+        return nullptr;
     }
-    diags_.error(tok.span, std::string("expected type specifier, got ") + token_kind_name(tok.kind));
-    return nullptr;
+
+    SourceSpan full_span = SourceSpan::merge(start_span, previous().span);
+    std::unique_ptr<TypeExpr> base;
+
+    if (!alias_name.empty()) {
+        base = std::make_unique<NamedTypeExpr>(full_span, alias_name);
+    } else if (seen_void) {
+        base = std::make_unique<BuiltinTypeExpr>(full_span, BuiltinTypeExpr::Kind::Void);
+    } else if (seen_bool) {
+        base = std::make_unique<BuiltinTypeExpr>(full_span, BuiltinTypeExpr::Kind::Bool);
+    } else if (seen_double) {
+        base = std::make_unique<BuiltinTypeExpr>(full_span, BuiltinTypeExpr::Kind::Double);
+    } else if (seen_char) {
+        base = std::make_unique<BuiltinTypeExpr>(
+            full_span, seen_unsigned ? BuiltinTypeExpr::Kind::UChar : BuiltinTypeExpr::Kind::Char);
+    } else if (seen_short) {
+        base = std::make_unique<BuiltinTypeExpr>(
+            full_span, seen_unsigned ? BuiltinTypeExpr::Kind::UShort : BuiltinTypeExpr::Kind::Short);
+    } else if (long_count >= 2) {
+        base = std::make_unique<BuiltinTypeExpr>(
+            full_span,
+            seen_unsigned ? BuiltinTypeExpr::Kind::ULongLong : BuiltinTypeExpr::Kind::LongLong);
+    } else if (long_count == 1) {
+        base = std::make_unique<BuiltinTypeExpr>(
+            full_span, seen_unsigned ? BuiltinTypeExpr::Kind::ULong : BuiltinTypeExpr::Kind::Long);
+    } else {
+        (void)seen_signed;
+        (void)seen_int;
+        base = std::make_unique<BuiltinTypeExpr>(
+            full_span, seen_unsigned ? BuiltinTypeExpr::Kind::UInt : BuiltinTypeExpr::Kind::Int);
+    }
+
+    if (is_const) {
+        base = std::make_unique<QualTypeExpr>(full_span, true, std::move(base));
+    }
+    return base;
+}
+
+std::unique_ptr<TypeExpr> Parser::parse_ptr_ref_prefixes(std::unique_ptr<TypeExpr> base) {
+    while (true) {
+        if (match(TokenKind::Star)) {
+            SourceSpan sp = SourceSpan::merge(base->span, previous().span);
+            base = std::make_unique<PointerTypeExpr>(sp, std::move(base));
+            if (match(TokenKind::KwConst)) {
+                sp = SourceSpan::merge(base->span, previous().span);
+                base = std::make_unique<QualTypeExpr>(sp, true, std::move(base));
+            }
+        } else if (match(TokenKind::Amp)) {
+            SourceSpan sp = SourceSpan::merge(base->span, previous().span);
+            base = std::make_unique<ReferenceTypeExpr>(sp, std::move(base));
+        } else {
+            break;
+        }
+    }
+    return base;
+}
+
+std::unique_ptr<TypeExpr> Parser::parse_array_suffixes(std::unique_ptr<TypeExpr> elem) {
+    while (match(TokenKind::LBracket)) {
+        std::optional<uint64_t> sz;
+        if (!check(TokenKind::RBracket)) {
+            if (!check(TokenKind::IntLiteral)) {
+                diags_.error(peek().span, "expected constant integer array bound");
+                return nullptr;
+            }
+            sz = advance().int_value;
+        }
+        if (!expect(TokenKind::RBracket, "expected ']' after array bound")) {
+            return nullptr;
+        }
+        SourceSpan sp = SourceSpan::merge(elem->span, previous().span);
+        elem = std::make_unique<ArrayTypeExpr>(sp, std::move(elem), sz);
+    }
+    return elem;
+}
+
+std::unique_ptr<TypeExpr> Parser::parse_type_id() {
+    auto base = parse_base_type();
+    if (!base) return nullptr;
+    base = parse_ptr_ref_prefixes(std::move(base));
+    return parse_array_suffixes(std::move(base));
 }
 
 std::unique_ptr<TranslationUnit> Parser::parse_translation_unit() {
@@ -241,8 +440,62 @@ std::unique_ptr<TranslationUnit> Parser::parse_translation_unit() {
     return tu;
 }
 
+std::optional<TypeAliasDecl> Parser::parse_typedef_decl() {
+    SourceSpan start_span = advance().span;  // 'typedef'
+    auto base = parse_base_type();
+    if (!base) return std::nullopt;
+    auto target = parse_ptr_ref_prefixes(std::move(base));
+    if (!check(TokenKind::Identifier)) {
+        diags_.error(peek().span, "expected type alias name in typedef");
+        return std::nullopt;
+    }
+    std::string name = advance().lexeme;
+    target = parse_array_suffixes(std::move(target));
+    if (!target) return std::nullopt;
+    expect(TokenKind::Semicolon, "expected ';' after typedef");
+    known_type_names_.insert(name);
+    return TypeAliasDecl{SourceSpan::merge(start_span, previous().span), std::move(name),
+                         std::move(target)};
+}
+
+std::optional<TypeAliasDecl> Parser::parse_using_alias_decl() {
+    SourceSpan start_span = advance().span;  // 'using'
+    if (!check(TokenKind::Identifier)) {
+        diags_.error(peek().span, "expected identifier after 'using'");
+        return std::nullopt;
+    }
+    std::string name = advance().lexeme;
+    if (!expect(TokenKind::Assign, "expected '=' in 'using' type alias")) {
+        return std::nullopt;
+    }
+    auto target = parse_type_id();
+    if (!target) return std::nullopt;
+    expect(TokenKind::Semicolon, "expected ';' after 'using' alias");
+    known_type_names_.insert(name);
+    return TypeAliasDecl{SourceSpan::merge(start_span, previous().span), std::move(name),
+                         std::move(target)};
+}
+
 void Parser::parse_top_level_into(TranslationUnit& tu, bool is_extern_c) {
     if (match(TokenKind::Semicolon)) {
+        return;
+    }
+    if (!is_extern_c && check(TokenKind::KwTypedef)) {
+        auto al = parse_typedef_decl();
+        if (al.has_value()) {
+            tu.aliases.push_back(std::move(*al));
+        } else {
+            synchronize_top_level();
+        }
+        return;
+    }
+    if (!is_extern_c && check(TokenKind::KwUsing)) {
+        auto al = parse_using_alias_decl();
+        if (al.has_value()) {
+            tu.aliases.push_back(std::move(*al));
+        } else {
+            synchronize_top_level();
+        }
         return;
     }
     if (!is_extern_c && match(TokenKind::KwExtern)) {
@@ -280,13 +533,15 @@ void Parser::parse_top_level_into(TranslationUnit& tu, bool is_extern_c) {
 
 std::unique_ptr<FunctionDecl> Parser::parse_function_decl(bool is_extern_c) {
     SourceSpan start_span = peek().span;
-    auto ret_type = parse_type();
-    if (!ret_type) {
+    auto ret_base = parse_base_type();
+    if (!ret_base) {
         return nullptr;
     }
+    auto ret_type = parse_ptr_ref_prefixes(std::move(ret_base));
 
     if (!check(TokenKind::Identifier)) {
-        diags_.error(peek().span, std::string("expected function name, got ") + token_kind_name(peek().kind));
+        diags_.error(peek().span,
+                     std::string("expected function name, got ") + token_kind_name(peek().kind));
         return nullptr;
     }
     Token name_tok = advance();
@@ -297,22 +552,26 @@ std::unique_ptr<FunctionDecl> Parser::parse_function_decl(bool is_extern_c) {
 
     std::vector<ParamDecl> params;
     if (!check(TokenKind::RParen)) {
-        // Handle C-style fn(void)
         if (check(TokenKind::KwVoid) && peek(1).kind == TokenKind::RParen) {
             advance();
         } else {
             while (true) {
                 SourceSpan pstart = peek().span;
-                auto ptype = parse_type();
-                if (!ptype) {
+                auto pbase = parse_base_type();
+                if (!pbase) {
                     return nullptr;
                 }
+                auto ptype = parse_ptr_ref_prefixes(std::move(pbase));
                 std::string pname;
                 SourceSpan pend = previous().span;
                 if (check(TokenKind::Identifier)) {
                     Token pt = advance();
                     pname = pt.lexeme;
                     pend = pt.span;
+                }
+                ptype = parse_array_suffixes(std::move(ptype));
+                if (!ptype) {
+                    return nullptr;
                 }
                 params.push_back(ParamDecl{SourceSpan::merge(pstart, pend), std::move(ptype),
                                            std::move(pname), nullptr});
@@ -367,12 +626,25 @@ std::unique_ptr<BlockStmt> Parser::parse_block() {
         }
     }
     expect(TokenKind::RBrace, "expected '}'");
-    return std::make_unique<BlockStmt>(SourceSpan::merge(start_span, previous().span), std::move(stmts));
+    return std::make_unique<BlockStmt>(SourceSpan::merge(start_span, previous().span),
+                                       std::move(stmts));
 }
 
 std::unique_ptr<Stmt> Parser::parse_stmt() {
     if (check(TokenKind::LBrace)) {
         return parse_block();
+    }
+    if (check(TokenKind::KwTypedef)) {
+        SourceSpan sp = peek().span;
+        auto al = parse_typedef_decl();
+        if (!al.has_value()) return nullptr;
+        return std::make_unique<TypeAliasStmt>(sp, std::move(*al));
+    }
+    if (check(TokenKind::KwUsing)) {
+        SourceSpan sp = peek().span;
+        auto al = parse_using_alias_decl();
+        if (!al.has_value()) return nullptr;
+        return std::make_unique<TypeAliasStmt>(sp, std::move(*al));
     }
     if (starts_type()) {
         return parse_var_decl_stmt(true);
@@ -412,34 +684,42 @@ std::unique_ptr<Stmt> Parser::parse_stmt() {
         return nullptr;
     }
     expect(TokenKind::Semicolon, "expected ';' after expression");
-    return std::make_unique<ExprStmt>(SourceSpan::merge(start_span, previous().span), std::move(expr));
+    return std::make_unique<ExprStmt>(SourceSpan::merge(start_span, previous().span),
+                                      std::move(expr));
 }
 
 std::unique_ptr<Stmt> Parser::parse_var_decl_stmt(bool expect_semicolon) {
     SourceSpan start_span = peek().span;
-    auto type = parse_type();
-    if (!type) {
+    auto base_type = parse_base_type();
+    if (!base_type) {
         return nullptr;
     }
 
     std::vector<VarDeclItem> items;
     while (true) {
+        auto decl_type = parse_ptr_ref_prefixes(clone_type_expr(base_type.get()));
         if (!check(TokenKind::Identifier)) {
             diags_.error(peek().span, "expected variable name in declaration");
             return nullptr;
         }
         Token name_tok = advance();
+        decl_type = parse_array_suffixes(std::move(decl_type));
+        if (!decl_type) {
+            return nullptr;
+        }
+
         std::unique_ptr<Expr> init;
-        SourceSpan end_span = name_tok.span;
+        SourceSpan end_span = previous().span;
         if (match(TokenKind::Assign)) {
-            init = parse_assignment_expr();
+            init = parse_initializer();
             if (!init) {
                 return nullptr;
             }
             end_span = init->span;
         }
-        items.push_back(VarDeclItem{SourceSpan::merge(name_tok.span, end_span), name_tok.lexeme,
-                                    std::move(init), nullptr});
+        items.push_back(VarDeclItem{SourceSpan::merge(name_tok.span, end_span),
+                                    std::move(decl_type), name_tok.lexeme, std::move(init),
+                                    nullptr});
         if (!match(TokenKind::Comma)) {
             break;
         }
@@ -449,27 +729,21 @@ std::unique_ptr<Stmt> Parser::parse_var_decl_stmt(bool expect_semicolon) {
         expect(TokenKind::Semicolon, "expected ';' after variable declaration");
     }
     return std::make_unique<VarDeclStmt>(SourceSpan::merge(start_span, previous().span),
-                                         std::move(type), std::move(items));
+                                         std::move(items));
 }
 
 std::unique_ptr<Stmt> Parser::parse_if_stmt() {
     SourceSpan start_span = advance().span;  // 'if'
     expect(TokenKind::LParen, "expected '(' after 'if'");
     auto cond = parse_expr();
-    if (!cond) {
-        return nullptr;
-    }
+    if (!cond) return nullptr;
     expect(TokenKind::RParen, "expected ')' after 'if' condition");
     auto then_br = parse_stmt();
-    if (!then_br) {
-        return nullptr;
-    }
+    if (!then_br) return nullptr;
     std::unique_ptr<Stmt> else_br;
     if (match(TokenKind::KwElse)) {
         else_br = parse_stmt();
-        if (!else_br) {
-            return nullptr;
-        }
+        if (!else_br) return nullptr;
     }
     return std::make_unique<IfStmt>(SourceSpan::merge(start_span, previous().span), std::move(cond),
                                     std::move(then_br), std::move(else_br));
@@ -479,14 +753,10 @@ std::unique_ptr<Stmt> Parser::parse_while_stmt() {
     SourceSpan start_span = advance().span;  // 'while'
     expect(TokenKind::LParen, "expected '(' after 'while'");
     auto cond = parse_expr();
-    if (!cond) {
-        return nullptr;
-    }
+    if (!cond) return nullptr;
     expect(TokenKind::RParen, "expected ')' after 'while' condition");
     auto body = parse_stmt();
-    if (!body) {
-        return nullptr;
-    }
+    if (!body) return nullptr;
     return std::make_unique<WhileStmt>(SourceSpan::merge(start_span, previous().span),
                                        std::move(cond), std::move(body));
 }
@@ -494,15 +764,11 @@ std::unique_ptr<Stmt> Parser::parse_while_stmt() {
 std::unique_ptr<Stmt> Parser::parse_do_while_stmt() {
     SourceSpan start_span = advance().span;  // 'do'
     auto body = parse_stmt();
-    if (!body) {
-        return nullptr;
-    }
+    if (!body) return nullptr;
     expect(TokenKind::KwWhile, "expected 'while' after 'do' body");
     expect(TokenKind::LParen, "expected '(' after 'while'");
     auto cond = parse_expr();
-    if (!cond) {
-        return nullptr;
-    }
+    if (!cond) return nullptr;
     expect(TokenKind::RParen, "expected ')' after 'do/while' condition");
     expect(TokenKind::Semicolon, "expected ';' after 'do/while'");
     return std::make_unique<DoWhileStmt>(SourceSpan::merge(start_span, previous().span),
@@ -518,15 +784,11 @@ std::unique_ptr<Stmt> Parser::parse_for_stmt() {
         init = nullptr;
     } else if (starts_type()) {
         init = parse_var_decl_stmt(true);
-        if (!init) {
-            return nullptr;
-        }
+        if (!init) return nullptr;
     } else {
         SourceSpan isp = peek().span;
         auto e = parse_expr();
-        if (!e) {
-            return nullptr;
-        }
+        if (!e) return nullptr;
         expect(TokenKind::Semicolon, "expected ';' after 'for' initializer");
         init = std::make_unique<ExprStmt>(SourceSpan::merge(isp, previous().span), std::move(e));
     }
@@ -534,25 +796,19 @@ std::unique_ptr<Stmt> Parser::parse_for_stmt() {
     std::unique_ptr<Expr> cond;
     if (!check(TokenKind::Semicolon)) {
         cond = parse_expr();
-        if (!cond) {
-            return nullptr;
-        }
+        if (!cond) return nullptr;
     }
     expect(TokenKind::Semicolon, "expected ';' after 'for' condition");
 
     std::unique_ptr<Expr> step;
     if (!check(TokenKind::RParen)) {
         step = parse_expr();
-        if (!step) {
-            return nullptr;
-        }
+        if (!step) return nullptr;
     }
     expect(TokenKind::RParen, "expected ')' after 'for' clauses");
 
     auto body = parse_stmt();
-    if (!body) {
-        return nullptr;
-    }
+    if (!body) return nullptr;
     return std::make_unique<ForStmt>(SourceSpan::merge(start_span, previous().span),
                                      std::move(init), std::move(cond), std::move(step),
                                      std::move(body));
@@ -563,25 +819,43 @@ std::unique_ptr<Stmt> Parser::parse_return_stmt() {
     std::unique_ptr<Expr> value;
     if (!check(TokenKind::Semicolon)) {
         value = parse_expr();
-        if (!value) {
-            return nullptr;
-        }
+        if (!value) return nullptr;
     }
     expect(TokenKind::Semicolon, "expected ';' after 'return'");
     return std::make_unique<ReturnStmt>(SourceSpan::merge(start_span, previous().span),
                                         std::move(value));
 }
 
+std::unique_ptr<Expr> Parser::parse_initializer() {
+    if (check(TokenKind::LBrace)) {
+        return parse_init_list();
+    }
+    return parse_assignment_expr();
+}
+
+std::unique_ptr<Expr> Parser::parse_init_list() {
+    SourceSpan start_span = advance().span;  // '{'
+    std::vector<std::unique_ptr<Expr>> elements;
+    while (!at_end() && !check(TokenKind::RBrace)) {
+        auto el = parse_initializer();
+        if (!el) return nullptr;
+        elements.push_back(std::move(el));
+        if (!match(TokenKind::Comma)) {
+            break;
+        }
+    }
+    expect(TokenKind::RBrace, "expected '}' to close initializer list");
+    return std::make_unique<InitListExpr>(SourceSpan::merge(start_span, previous().span),
+                                          std::move(elements));
+}
+
 std::unique_ptr<Expr> Parser::parse_assignment_expr() {
-    // Precedence 2 skips Comma (precedence 1)
     return parse_expr(2);
 }
 
 std::unique_ptr<Expr> Parser::parse_expr(int min_prec) {
     auto lhs = parse_unary_expr();
-    if (!lhs) {
-        return nullptr;
-    }
+    if (!lhs) return nullptr;
 
     while (!at_end()) {
         TokenKind kind = peek().kind;
@@ -591,18 +865,14 @@ std::unique_ptr<Expr> Parser::parse_expr(int min_prec) {
         }
 
         if (kind == TokenKind::Question) {
-            advance();  // '?'
-            auto then_e = parse_expr(0);  // inside ? : full expression allowed
-            if (!then_e) {
-                return nullptr;
-            }
+            advance();
+            auto then_e = parse_expr(0);
+            if (!then_e) return nullptr;
             if (!expect(TokenKind::Colon, "expected ':' in ternary conditional expression")) {
                 return nullptr;
             }
-            auto else_e = parse_expr(prec);  // right-associative
-            if (!else_e) {
-                return nullptr;
-            }
+            auto else_e = parse_expr(prec);
+            if (!else_e) return nullptr;
             SourceSpan sp = SourceSpan::merge(lhs->span, else_e->span);
             lhs = std::make_unique<TernaryExpr>(sp, std::move(lhs), std::move(then_e),
                                                 std::move(else_e));
@@ -616,9 +886,7 @@ std::unique_ptr<Expr> Parser::parse_expr(int min_prec) {
         advance();
         int next_min = is_right_associative(kind) ? prec : (prec + 1);
         auto rhs = parse_expr(next_min);
-        if (!rhs) {
-            return nullptr;
-        }
+        if (!rhs) return nullptr;
         SourceSpan sp = SourceSpan::merge(lhs->span, rhs->span);
         lhs = std::make_unique<BinaryExpr>(sp, *bop, std::move(lhs), std::move(rhs));
     }
@@ -628,6 +896,49 @@ std::unique_ptr<Expr> Parser::parse_expr(int min_prec) {
 
 std::unique_ptr<Expr> Parser::parse_unary_expr() {
     const Token& tok = peek();
+
+    // Speculative check for C-style cast: (Type)expr
+    if (tok.kind == TokenKind::LParen && starts_type(1)) {
+        size_t saved = save();
+        size_t prev_errs = diags_.error_count();
+        advance();  // '('
+        auto target = parse_type_id();
+        if (target && diags_.error_count() == prev_errs && match(TokenKind::RParen) &&
+            can_start_unary_expr(peek().kind)) {
+            auto operand = parse_unary_expr();
+            if (!operand) return nullptr;
+            SourceSpan sp = SourceSpan::merge(tok.span, operand->span);
+            return std::make_unique<CastExpr>(sp, CastExpr::Kind::CStyle, std::move(target),
+                                              std::move(operand));
+        }
+        restore(saved);
+    }
+
+    if (match(TokenKind::KwSizeof)) {
+        SourceSpan start_span = tok.span;
+        if (match(TokenKind::LParen)) {
+            if (starts_type()) {
+                size_t saved = save();
+                size_t prev_errs = diags_.error_count();
+                auto t = parse_type_id();
+                if (t && diags_.error_count() == prev_errs && match(TokenKind::RParen)) {
+                    return std::make_unique<SizeofExpr>(
+                        SourceSpan::merge(start_span, previous().span), std::move(t), nullptr);
+                }
+                restore(saved);
+            }
+            auto e = parse_expr();
+            if (!e) return nullptr;
+            expect(TokenKind::RParen, "expected ')' after sizeof expression");
+            return std::make_unique<SizeofExpr>(SourceSpan::merge(start_span, previous().span),
+                                                nullptr, std::move(e));
+        }
+        auto e = parse_unary_expr();
+        if (!e) return nullptr;
+        return std::make_unique<SizeofExpr>(SourceSpan::merge(start_span, e->span), nullptr,
+                                            std::move(e));
+    }
+
     if (match(TokenKind::Minus)) {
         auto sub = parse_unary_expr();
         if (!sub) return nullptr;
@@ -664,14 +975,24 @@ std::unique_ptr<Expr> Parser::parse_unary_expr() {
         return std::make_unique<UnaryExpr>(SourceSpan::merge(tok.span, sub->span), UnaryOp::PreDec,
                                            std::move(sub));
     }
+    if (match(TokenKind::Amp)) {
+        auto sub = parse_unary_expr();
+        if (!sub) return nullptr;
+        return std::make_unique<UnaryExpr>(SourceSpan::merge(tok.span, sub->span), UnaryOp::AddrOf,
+                                           std::move(sub));
+    }
+    if (match(TokenKind::Star)) {
+        auto sub = parse_unary_expr();
+        if (!sub) return nullptr;
+        return std::make_unique<UnaryExpr>(SourceSpan::merge(tok.span, sub->span), UnaryOp::Deref,
+                                           std::move(sub));
+    }
     return parse_postfix_expr();
 }
 
 std::unique_ptr<Expr> Parser::parse_postfix_expr() {
     auto expr = parse_primary_expr();
-    if (!expr) {
-        return nullptr;
-    }
+    if (!expr) return nullptr;
 
     while (!at_end()) {
         if (match(TokenKind::LParen)) {
@@ -679,9 +1000,7 @@ std::unique_ptr<Expr> Parser::parse_postfix_expr() {
             if (!check(TokenKind::RParen)) {
                 while (true) {
                     auto arg = parse_assignment_expr();
-                    if (!arg) {
-                        return nullptr;
-                    }
+                    if (!arg) return nullptr;
                     args.push_back(std::move(arg));
                     if (!match(TokenKind::Comma)) {
                         break;
@@ -696,6 +1015,12 @@ std::unique_ptr<Expr> Parser::parse_postfix_expr() {
             SourceSpan sp = SourceSpan::merge(expr->span, previous().span);
             expr = std::make_unique<CallExpr>(sp, std::move(callee_name), std::move(expr),
                                               std::move(args));
+        } else if (match(TokenKind::LBracket)) {
+            auto idx = parse_expr();
+            if (!idx) return nullptr;
+            expect(TokenKind::RBracket, "expected ']' after subscript index");
+            SourceSpan sp = SourceSpan::merge(expr->span, previous().span);
+            expr = std::make_unique<SubscriptExpr>(sp, std::move(expr), std::move(idx));
         } else if (match(TokenKind::PlusPlus)) {
             SourceSpan sp = SourceSpan::merge(expr->span, previous().span);
             expr = std::make_unique<UnaryExpr>(sp, UnaryOp::PostInc, std::move(expr));
@@ -712,7 +1037,14 @@ std::unique_ptr<Expr> Parser::parse_postfix_expr() {
 std::unique_ptr<Expr> Parser::parse_primary_expr() {
     const Token& tok = peek();
     if (match(TokenKind::IntLiteral)) {
-        return std::make_unique<IntLiteralExpr>(tok.span, static_cast<int64_t>(tok.int_value));
+        return std::make_unique<IntLiteralExpr>(tok.span, tok.int_value, tok.has_unsigned_suffix,
+                                                tok.has_long_suffix, tok.has_long_long_suffix);
+    }
+    if (match(TokenKind::FloatLiteral)) {
+        return std::make_unique<FloatLiteralExpr>(tok.span, tok.float_value);
+    }
+    if (match(TokenKind::CharLiteral)) {
+        return std::make_unique<CharLiteralExpr>(tok.span, static_cast<char>(tok.int_value));
     }
     if (match(TokenKind::KwTrue)) {
         return std::make_unique<BoolLiteralExpr>(tok.span, true);
@@ -720,14 +1052,29 @@ std::unique_ptr<Expr> Parser::parse_primary_expr() {
     if (match(TokenKind::KwFalse)) {
         return std::make_unique<BoolLiteralExpr>(tok.span, false);
     }
+    if (match(TokenKind::KwNullptr)) {
+        return std::make_unique<NullptrExpr>(tok.span);
+    }
+    if (match(TokenKind::KwStaticCast)) {
+        SourceSpan start_span = tok.span;
+        expect(TokenKind::Less, "expected '<' after 'static_cast'");
+        auto target = parse_type_id();
+        if (!target) return nullptr;
+        expect(TokenKind::Greater, "expected '>' after static_cast target type");
+        expect(TokenKind::LParen, "expected '(' for static_cast operand");
+        auto op = parse_expr();
+        if (!op) return nullptr;
+        expect(TokenKind::RParen, "expected ')' after static_cast operand");
+        return std::make_unique<CastExpr>(SourceSpan::merge(start_span, previous().span),
+                                          CastExpr::Kind::StaticCast, std::move(target),
+                                          std::move(op));
+    }
     if (match(TokenKind::Identifier)) {
         return std::make_unique<IdentifierExpr>(tok.span, tok.lexeme);
     }
     if (match(TokenKind::LParen)) {
         auto inner = parse_expr();
-        if (!inner) {
-            return nullptr;
-        }
+        if (!inner) return nullptr;
         expect(TokenKind::RParen, "expected ')' after parenthesized expression");
         inner->span = SourceSpan::merge(tok.span, previous().span);
         return inner;

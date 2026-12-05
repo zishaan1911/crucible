@@ -51,6 +51,7 @@ struct Operand {
         VReg,
         ConstInt,
         ConstBool,
+        ConstFloat,
     };
 
     Kind kind = Kind::None;
@@ -58,6 +59,7 @@ struct Operand {
     uint32_t vreg_id = 0;
     int64_t int_val = 0;
     bool bool_val = false;
+    double float_val = 0.0;
 
     static Operand none() { return Operand{}; }
     static Operand vreg(uint32_t id, IRType t) {
@@ -81,6 +83,13 @@ struct Operand {
         o.bool_val = val;
         return o;
     }
+    static Operand const_float(double val) {
+        Operand o;
+        o.kind = Kind::ConstFloat;
+        o.type = IRType::F64;
+        o.float_val = val;
+        return o;
+    }
 
     bool is_none() const { return kind == Kind::None; }
     bool is_vreg() const { return kind == Kind::VReg; }
@@ -92,19 +101,29 @@ enum class Opcode {
     Load,
     Store,
 
-    // Arithmetic / Bitwise
+    // Integer Arithmetic / Bitwise
     Add,
     Sub,
     Mul,
     SDiv,
+    UDiv,
     SRem,
+    URem,
     And,
     Or,
     Xor,
     Shl,
     AShr,
+    LShr,
     Neg,
     BitNot,
+
+    // Floating-Point Arithmetic (F64)
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+    FNeg,
 
     // Integer Comparisons (result I1)
     ICmpEq,
@@ -113,12 +132,34 @@ enum class Opcode {
     ICmpSLe,
     ICmpSGt,
     ICmpSGe,
+    ICmpULt,
+    ICmpULe,
+    ICmpUGt,
+    ICmpUGe,
+
+    // Floating-Point Comparisons (result I1)
+    FCmpEq,
+    FCmpNe,
+    FCmpLt,
+    FCmpLe,
+    FCmpGt,
+    FCmpGe,
+
+    // Pointer arithmetic
+    PtrAdd,  // (ptr, i64 byte_offset) -> ptr
 
     // Conversions
     ZExt,
     SExt,
     Trunc,
     IntToBool,
+    SIToFP,
+    UIToFP,
+    FPToSI,
+    FPToUI,
+    FloatToBool,
+    PtrToInt,
+    IntToPtr,
 
     // Calls & Control Flow
     Call,

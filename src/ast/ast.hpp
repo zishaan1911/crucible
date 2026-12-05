@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,17 @@ struct BuiltinTypeExpr : TypeExpr {
     enum class Kind {
         Void,
         Bool,
+        Char,
+        UChar,
+        Short,
+        UShort,
         Int,
+        UInt,
+        Long,
+        ULong,
+        LongLong,
+        ULongLong,
+        Double,
     };
     Kind kind;
 
@@ -37,6 +48,42 @@ struct NamedTypeExpr : TypeExpr {
     std::string name;
 
     NamedTypeExpr(SourceSpan s, std::string n) : name(std::move(n)) { span = s; }
+};
+
+struct QualTypeExpr : TypeExpr {
+    bool is_const = true;
+    std::unique_ptr<TypeExpr> inner;
+
+    QualTypeExpr(SourceSpan s, bool c, std::unique_ptr<TypeExpr> in)
+        : is_const(c), inner(std::move(in)) {
+        span = s;
+    }
+};
+
+struct PointerTypeExpr : TypeExpr {
+    std::unique_ptr<TypeExpr> pointee;
+
+    PointerTypeExpr(SourceSpan s, std::unique_ptr<TypeExpr> p) : pointee(std::move(p)) {
+        span = s;
+    }
+};
+
+struct ReferenceTypeExpr : TypeExpr {
+    std::unique_ptr<TypeExpr> pointee;
+
+    ReferenceTypeExpr(SourceSpan s, std::unique_ptr<TypeExpr> p) : pointee(std::move(p)) {
+        span = s;
+    }
+};
+
+struct ArrayTypeExpr : TypeExpr {
+    std::unique_ptr<TypeExpr> element;
+    std::optional<uint64_t> size;
+
+    ArrayTypeExpr(SourceSpan s, std::unique_ptr<TypeExpr> elem, std::optional<uint64_t> sz)
+        : element(std::move(elem)), size(sz) {
+        span = s;
+    }
 };
 
 // ============================================================
@@ -50,15 +97,37 @@ struct Expr {
 };
 
 struct IntLiteralExpr : Expr {
-    int64_t value;
+    uint64_t value;
+    bool is_unsigned = false;
+    bool is_long = false;
+    bool is_long_long = false;
 
-    IntLiteralExpr(SourceSpan s, int64_t v) : value(v) { span = s; }
+    IntLiteralExpr(SourceSpan s, uint64_t v, bool u = false, bool l = false, bool ll = false)
+        : value(v), is_unsigned(u), is_long(l), is_long_long(ll) {
+        span = s;
+    }
+};
+
+struct FloatLiteralExpr : Expr {
+    double value;
+
+    FloatLiteralExpr(SourceSpan s, double v) : value(v) { span = s; }
+};
+
+struct CharLiteralExpr : Expr {
+    char value;
+
+    CharLiteralExpr(SourceSpan s, char v) : value(v) { span = s; }
 };
 
 struct BoolLiteralExpr : Expr {
     bool value;
 
     BoolLiteralExpr(SourceSpan s, bool v) : value(v) { span = s; }
+};
+
+struct NullptrExpr : Expr {
+    explicit NullptrExpr(SourceSpan s) { span = s; }
 };
 
 struct IdentifierExpr : Expr {
@@ -77,6 +146,8 @@ enum class UnaryOp {
     PreDec,
     PostInc,
     PostDec,
+    AddrOf,
+    Deref,
 };
 
 struct UnaryExpr : Expr {
@@ -138,7 +209,8 @@ struct TernaryExpr : Expr {
     std::unique_ptr<Expr> then_expr;
     std::unique_ptr<Expr> else_expr;
 
-    TernaryExpr(SourceSpan s, std::unique_ptr<Expr> c, std::unique_ptr<Expr> t, std::unique_ptr<Expr> e)
+    TernaryExpr(SourceSpan s, std::unique_ptr<Expr> c, std::unique_ptr<Expr> t,
+                std::unique_ptr<Expr> e)
         : cond(std::move(c)), then_expr(std::move(t)), else_expr(std::move(e)) {
         span = s;
     }
@@ -153,6 +225,51 @@ struct CallExpr : Expr {
     CallExpr(SourceSpan s, std::string name, std::unique_ptr<Expr> c,
              std::vector<std::unique_ptr<Expr>> a)
         : callee_name(std::move(name)), callee(std::move(c)), args(std::move(a)) {
+        span = s;
+    }
+};
+
+struct SubscriptExpr : Expr {
+    std::unique_ptr<Expr> base;
+    std::unique_ptr<Expr> index;
+
+    SubscriptExpr(SourceSpan s, std::unique_ptr<Expr> b, std::unique_ptr<Expr> idx)
+        : base(std::move(b)), index(std::move(idx)) {
+        span = s;
+    }
+};
+
+struct CastExpr : Expr {
+    enum class Kind {
+        CStyle,
+        StaticCast,
+    };
+    Kind kind;
+    std::unique_ptr<TypeExpr> target_type;
+    std::unique_ptr<Expr> operand;
+
+    CastExpr(SourceSpan s, Kind k, std::unique_ptr<TypeExpr> t, std::unique_ptr<Expr> op)
+        : kind(k), target_type(std::move(t)), operand(std::move(op)) {
+        span = s;
+    }
+};
+
+struct SizeofExpr : Expr {
+    std::unique_ptr<TypeExpr> type_arg;
+    std::unique_ptr<Expr> expr_arg;
+    uint64_t evaluated_size = 0;
+
+    SizeofExpr(SourceSpan s, std::unique_ptr<TypeExpr> t, std::unique_ptr<Expr> e)
+        : type_arg(std::move(t)), expr_arg(std::move(e)) {
+        span = s;
+    }
+};
+
+struct InitListExpr : Expr {
+    std::vector<std::unique_ptr<Expr>> elements;
+
+    InitListExpr(SourceSpan s, std::vector<std::unique_ptr<Expr>> elems)
+        : elements(std::move(elems)) {
         span = s;
     }
 };
@@ -176,19 +293,28 @@ struct BlockStmt : Stmt {
 
 struct VarDeclItem {
     SourceSpan span{};
+    std::unique_ptr<TypeExpr> type;
     std::string name;
     std::unique_ptr<Expr> init;
     Symbol* resolved_symbol = nullptr;
 };
 
 struct VarDeclStmt : Stmt {
-    std::unique_ptr<TypeExpr> type;
     std::vector<VarDeclItem> items;
 
-    VarDeclStmt(SourceSpan s, std::unique_ptr<TypeExpr> t, std::vector<VarDeclItem> it)
-        : type(std::move(t)), items(std::move(it)) {
-        span = s;
-    }
+    VarDeclStmt(SourceSpan s, std::vector<VarDeclItem> it) : items(std::move(it)) { span = s; }
+};
+
+struct TypeAliasDecl {
+    SourceSpan span{};
+    std::string name;
+    std::unique_ptr<TypeExpr> target_type;
+};
+
+struct TypeAliasStmt : Stmt {
+    TypeAliasDecl alias;
+
+    TypeAliasStmt(SourceSpan s, TypeAliasDecl a) : alias(std::move(a)) { span = s; }
 };
 
 struct ExprStmt : Stmt {
@@ -279,6 +405,7 @@ struct FunctionDecl {
 };
 
 struct TranslationUnit {
+    std::vector<TypeAliasDecl> aliases;
     std::vector<std::unique_ptr<FunctionDecl>> functions;
 };
 

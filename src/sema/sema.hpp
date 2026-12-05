@@ -17,9 +17,15 @@ public:
 
 private:
     const Type* resolve_type_expr(const TypeExpr* te);
+    const Type* decay_type(const Type* t);
+    const Type* usual_arithmetic_conversion(const Type* a, const Type* b);
     bool is_assignable(const Type* dst, const Type* src) const;
+    bool can_bind_reference(const ReferenceType* ref_type, const Expr& init_expr,
+                            const Type* init_type) const;
     bool is_lvalue(const Expr* e) const;
+    bool is_modifiable_lvalue(const Expr* e) const;
 
+    void register_alias(const TypeAliasDecl& al);
     void register_function(FunctionDecl& fn);
     void analyze_function(FunctionDecl& fn);
 

@@ -9,26 +9,52 @@ std::string BuiltinType::to_string() const {
         case TypeKind::Error: return "<error>";
         case TypeKind::Void: return "void";
         case TypeKind::Bool: return "bool";
+        case TypeKind::Char: return "char";
+        case TypeKind::UChar: return "unsigned char";
+        case TypeKind::Short: return "short";
+        case TypeKind::UShort: return "unsigned short";
         case TypeKind::Int: return "int";
-        case TypeKind::Function: return "<fn>";
+        case TypeKind::UInt: return "unsigned int";
+        case TypeKind::Long: return "long";
+        case TypeKind::ULong: return "unsigned long";
+        case TypeKind::LongLong: return "long long";
+        case TypeKind::ULongLong: return "unsigned long long";
+        case TypeKind::Double: return "double";
+        case TypeKind::Nullptr: return "std::nullptr_t";
+        default: return "<builtin>";
     }
-    return "<unknown>";
 }
 
 uint32_t BuiltinType::size_bytes() const {
     switch (kind_) {
-        case TypeKind::Bool: return 1;
-        case TypeKind::Int: return 4;
-        default: return 0;
+        case TypeKind::Bool:
+        case TypeKind::Char:
+        case TypeKind::UChar:
+            return 1;
+        case TypeKind::Short:
+        case TypeKind::UShort:
+            return 2;
+        case TypeKind::Int:
+        case TypeKind::UInt:
+        case TypeKind::Long:
+        case TypeKind::ULong:
+            return 4;
+        case TypeKind::LongLong:
+        case TypeKind::ULongLong:
+        case TypeKind::Double:
+        case TypeKind::Nullptr:
+            return 8;
+        default:
+            return 0;
     }
 }
 
 uint32_t BuiltinType::align_bytes() const {
-    switch (kind_) {
-        case TypeKind::Bool: return 1;
-        case TypeKind::Int: return 4;
-        default: return 1;
-    }
+    return size_bytes() ? size_bytes() : 1;
+}
+
+std::string ArrayType::to_string() const {
+    return elem_->to_string() + "[" + std::to_string(count_) + "]";
 }
 
 std::string FunctionType::to_string() const {
@@ -46,7 +72,73 @@ TypeArena::TypeArena()
     : error_(std::make_unique<BuiltinType>(TypeKind::Error)),
       void_(std::make_unique<BuiltinType>(TypeKind::Void)),
       bool_(std::make_unique<BuiltinType>(TypeKind::Bool)),
-      int_(std::make_unique<BuiltinType>(TypeKind::Int)) {}
+      char_(std::make_unique<BuiltinType>(TypeKind::Char)),
+      uchar_(std::make_unique<BuiltinType>(TypeKind::UChar)),
+      short_(std::make_unique<BuiltinType>(TypeKind::Short)),
+      ushort_(std::make_unique<BuiltinType>(TypeKind::UShort)),
+      int_(std::make_unique<BuiltinType>(TypeKind::Int)),
+      uint_(std::make_unique<BuiltinType>(TypeKind::UInt)),
+      long_(std::make_unique<BuiltinType>(TypeKind::Long)),
+      ulong_(std::make_unique<BuiltinType>(TypeKind::ULong)),
+      long_long_(std::make_unique<BuiltinType>(TypeKind::LongLong)),
+      ulong_long_(std::make_unique<BuiltinType>(TypeKind::ULongLong)),
+      double_(std::make_unique<BuiltinType>(TypeKind::Double)),
+      nullptr_(std::make_unique<BuiltinType>(TypeKind::Nullptr)) {}
+
+const Type* TypeArena::get_const_type(const Type* inner) {
+    if (!inner || inner->is_const() || inner->is_reference() || inner->is_void() ||
+        inner->is_error()) {
+        return inner;
+    }
+    if (auto* arr = dynamic_cast<const ArrayType*>(inner)) {
+        return get_array_type(get_const_type(arr->element_type()), arr->count());
+    }
+    for (const auto& existing : const_types_) {
+        if (existing->inner() == inner) {
+            return existing.get();
+        }
+    }
+    auto created = std::make_unique<ConstType>(inner);
+    const Type* ptr = created.get();
+    const_types_.push_back(std::move(created));
+    return ptr;
+}
+
+const PointerType* TypeArena::get_pointer_type(const Type* pointee) {
+    for (const auto& existing : ptr_types_) {
+        if (existing->pointee() == pointee) {
+            return existing.get();
+        }
+    }
+    auto created = std::make_unique<PointerType>(pointee);
+    const PointerType* ptr = created.get();
+    ptr_types_.push_back(std::move(created));
+    return ptr;
+}
+
+const ReferenceType* TypeArena::get_reference_type(const Type* pointee) {
+    for (const auto& existing : ref_types_) {
+        if (existing->pointee() == pointee) {
+            return existing.get();
+        }
+    }
+    auto created = std::make_unique<ReferenceType>(pointee);
+    const ReferenceType* ptr = created.get();
+    ref_types_.push_back(std::move(created));
+    return ptr;
+}
+
+const ArrayType* TypeArena::get_array_type(const Type* elem, uint64_t count) {
+    for (const auto& existing : arr_types_) {
+        if (existing->element_type() == elem && existing->count() == count) {
+            return existing.get();
+        }
+    }
+    auto created = std::make_unique<ArrayType>(elem, count);
+    const ArrayType* ptr = created.get();
+    arr_types_.push_back(std::move(created));
+    return ptr;
+}
 
 const FunctionType* TypeArena::get_function_type(const Type* ret, std::vector<const Type*> params) {
     for (const auto& existing : fn_types_) {

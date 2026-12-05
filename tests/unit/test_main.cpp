@@ -262,6 +262,65 @@ CPPC_TEST(preprocessor_unterminated_if_error) {
     CPPC_ASSERT(diags.has_errors());
 }
 
+CPPC_TEST(types_and_sizeof) {
+    TypeArena arena;
+    CPPC_ASSERT_EQ(arena.char_type()->size_bytes(), 1u);
+    CPPC_ASSERT_EQ(arena.short_type()->size_bytes(), 2u);
+    CPPC_ASSERT_EQ(arena.int_type()->size_bytes(), 4u);
+    CPPC_ASSERT_EQ(arena.long_type()->size_bytes(), 4u);
+    CPPC_ASSERT_EQ(arena.long_long_type()->size_bytes(), 8u);
+    CPPC_ASSERT_EQ(arena.double_type()->size_bytes(), 8u);
+    CPPC_ASSERT_EQ(arena.get_pointer_type(arena.char_type())->size_bytes(), 8u);
+    CPPC_ASSERT_EQ(arena.get_array_type(arena.int_type(), 5)->size_bytes(), 20u);
+    const Type* ci = arena.get_const_type(arena.int_type());
+    CPPC_ASSERT(ci->is_const());
+    CPPC_ASSERT_EQ(ci->unqualified(), arena.int_type());
+}
+
+CPPC_TEST(sema_const_refs_and_pointers) {
+    // Valid const ref + pointer + alias
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file("ok.cpp",
+                                          "using i64 = long long;\n"
+                                          "int main() {\n"
+                                          "  int x = 5;\n"
+                                          "  int& r = x;\n"
+                                          "  const int& cr = 10;\n"
+                                          "  const int* p = &x;\n"
+                                          "  i64 sz = sizeof(x);\n"
+                                          "  return r + cr + *p + (int)sz;\n"
+                                          "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(sema.analyze(*tu));
+    }
+
+    // Invalid: bind non-const ref to rvalue, assign through const ptr, discard const
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file("bad.cpp",
+                                          "int main() {\n"
+                                          "  const int c = 1;\n"
+                                          "  int* p = &c;\n"
+                                          "  int& r = 42;\n"
+                                          "  return 0;\n"
+                                          "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT(diags.error_count() >= 2u);
+    }
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }

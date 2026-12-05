@@ -16,6 +16,7 @@ enum class SymbolKind {
     Variable,
     Parameter,
     Function,
+    TypeAlias,
 };
 
 struct Symbol {

@@ -1,6 +1,8 @@
 #include "codegen/x64_emitter.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <iomanip>
 #include <sstream>
 
 namespace cppc {
@@ -43,6 +45,16 @@ const char* reg8_for_arg(size_t idx) {
     }
 }
 
+const char* xmm_for_arg(size_t idx) {
+    switch (idx) {
+        case 0: return "xmm0";
+        case 1: return "xmm1";
+        case 2: return "xmm2";
+        case 3: return "xmm3";
+        default: return nullptr;
+    }
+}
+
 }  // namespace
 
 std::string X64Emitter::emit_module(const IRModule& mod) {
@@ -53,9 +65,20 @@ std::string X64Emitter::emit_module(const IRModule& mod) {
 
 void X64Emitter::emit_module(const IRModule& mod, std::ostream& os) {
     X64Emitter emitter(os);
-    os << ".intel_syntax noprefix\n";
-    os << ".text\n\n";
+    emitter.collect_constants(mod);
 
+    os << ".intel_syntax noprefix\n";
+    if (!emitter.f64_consts_.empty()) {
+        os << ".section .rdata,\"dr\"\n";
+        os << ".align 8\n";
+        for (size_t i = 0; i < emitter.f64_consts_.size(); ++i) {
+            os << ".LC_f64_" << i << ":\n";
+            os << "  .quad 0x" << std::hex << emitter.f64_consts_[i] << std::dec << "\n";
+        }
+        os << "\n";
+    }
+
+    os << ".text\n\n";
     for (size_t i = 0; i < mod.functions.size(); ++i) {
         const auto& fn = mod.functions[i];
         if (fn.is_declaration) {
@@ -63,6 +86,33 @@ void X64Emitter::emit_module(const IRModule& mod, std::ostream& os) {
         }
         emitter.emit_function(fn, i);
         os << "\n";
+    }
+}
+
+uint32_t X64Emitter::intern_f64(double val) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(bits));
+    auto it = f64_map_.find(bits);
+    if (it != f64_map_.end()) {
+        return it->second;
+    }
+    uint32_t idx = static_cast<uint32_t>(f64_consts_.size());
+    f64_consts_.push_back(bits);
+    f64_map_[bits] = idx;
+    return idx;
+}
+
+void X64Emitter::collect_constants(const IRModule& mod) {
+    for (const auto& fn : mod.functions) {
+        for (const auto& bb : fn.blocks) {
+            for (const auto& inst : bb.insts) {
+                for (const auto& op : inst.operands) {
+                    if (op.kind == Operand::Kind::ConstFloat) {
+                        intern_f64(op.float_val);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -79,7 +129,6 @@ X64Emitter::FrameLayout X64Emitter::compute_frame_layout(const IRFunction& fn) c
     uint32_t cursor = 0;
     size_t max_call_args = 0;
 
-    // Assign space for all Alloca buffers
     for (const auto& bb : fn.blocks) {
         for (const auto& inst : bb.insts) {
             if (inst.op == Opcode::Alloca && inst.dst_vreg >= 0) {
@@ -94,13 +143,11 @@ X64Emitter::FrameLayout X64Emitter::compute_frame_layout(const IRFunction& fn) c
         }
     }
 
-    // Assign 8-byte spill slot for every VReg
     for (uint32_t v = 0; v < fn.next_vreg; ++v) {
         cursor = align_up(cursor + 8, 8);
         layout.vreg_rbp_offset[v] = static_cast<int32_t>(cursor);
     }
 
-    // Win64 outgoing call area: 32-byte shadow space + stack args beyond 4
     uint32_t outgoing_bytes = 32;
     if (max_call_args > 4) {
         outgoing_bytes += static_cast<uint32_t>((max_call_args - 4) * 8);
@@ -115,6 +162,7 @@ X64Emitter::FrameLayout X64Emitter::compute_frame_layout(const IRFunction& fn) c
 
 void X64Emitter::load_operand_to_reg(const Operand& op, const char* reg64, const char* reg32,
                                      const char* reg8, const FrameLayout& frame) {
+    (void)reg8;
     if (op.kind == Operand::Kind::ConstBool) {
         os_ << "  mov " << reg32 << ", " << (op.bool_val ? 1 : 0) << "\n";
         return;
@@ -134,10 +182,9 @@ void X64Emitter::load_operand_to_reg(const Operand& op, const char* reg64, const
             case IRType::I1:
             case IRType::I8:
                 os_ << "  movzx " << reg32 << ", BYTE PTR [rbp - " << off << "]\n";
-                (void)reg8;
                 break;
             case IRType::I16:
-                os_ << "  movsx " << reg32 << ", WORD PTR [rbp - " << off << "]\n";
+                os_ << "  movzx " << reg32 << ", WORD PTR [rbp - " << off << "]\n";
                 break;
             case IRType::I32:
                 os_ << "  mov " << reg32 << ", DWORD PTR [rbp - " << off << "]\n";
@@ -176,6 +223,25 @@ void X64Emitter::store_reg_to_vreg(uint32_t vreg_id, IRType t, const char* reg64
     }
 }
 
+void X64Emitter::load_operand_to_xmm(const Operand& op, const char* xmm_reg,
+                                     const FrameLayout& frame) {
+    if (op.kind == Operand::Kind::ConstFloat) {
+        uint32_t idx = intern_f64(op.float_val);
+        os_ << "  movsd " << xmm_reg << ", QWORD PTR [rip + .LC_f64_" << idx << "]\n";
+        return;
+    }
+    if (op.kind == Operand::Kind::VReg) {
+        int32_t off = frame.vreg_rbp_offset[op.vreg_id];
+        os_ << "  movsd " << xmm_reg << ", QWORD PTR [rbp - " << off << "]\n";
+    }
+}
+
+void X64Emitter::store_xmm_to_vreg(uint32_t vreg_id, const char* xmm_reg,
+                                   const FrameLayout& frame) {
+    int32_t off = frame.vreg_rbp_offset[vreg_id];
+    os_ << "  movsd QWORD PTR [rbp - " << off << "], " << xmm_reg << "\n";
+}
+
 void X64Emitter::emit_function(const IRFunction& fn, size_t fn_index) {
     FrameLayout frame = compute_frame_layout(fn);
 
@@ -185,16 +251,24 @@ void X64Emitter::emit_function(const IRFunction& fn, size_t fn_index) {
     os_ << "  mov rbp, rsp\n";
     os_ << "  sub rsp, " << frame.frame_size << "\n";
 
-    // Store incoming Win64 arguments into parameter vreg slots
     for (size_t i = 0; i < fn.params.size(); ++i) {
         const auto& p = fn.params[i];
         if (i < 4) {
-            store_reg_to_vreg(p.vreg_id, p.type, reg64_for_arg(i), reg32_for_arg(i),
-                              reg8_for_arg(i), frame);
+            if (p.type == IRType::F64) {
+                store_xmm_to_vreg(p.vreg_id, xmm_for_arg(i), frame);
+            } else {
+                store_reg_to_vreg(p.vreg_id, p.type, reg64_for_arg(i), reg32_for_arg(i),
+                                  reg8_for_arg(i), frame);
+            }
         } else {
             int32_t caller_off = 48 + static_cast<int32_t>((i - 4) * 8);
-            os_ << "  mov rax, QWORD PTR [rbp + " << caller_off << "]\n";
-            store_reg_to_vreg(p.vreg_id, p.type, "rax", "eax", "al", frame);
+            if (p.type == IRType::F64) {
+                os_ << "  movsd xmm0, QWORD PTR [rbp + " << caller_off << "]\n";
+                store_xmm_to_vreg(p.vreg_id, "xmm0", frame);
+            } else {
+                os_ << "  mov rax, QWORD PTR [rbp + " << caller_off << "]\n";
+                store_reg_to_vreg(p.vreg_id, p.type, "rax", "eax", "al", frame);
+            }
         }
     }
 
@@ -225,6 +299,10 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                     os_ << "  movzx ecx, BYTE PTR [rax]\n";
                     store_reg_to_vreg(dst, inst.type, "rcx", "ecx", "cl", frame);
                     break;
+                case IRType::I16:
+                    os_ << "  movzx ecx, WORD PTR [rax]\n";
+                    store_reg_to_vreg(dst, inst.type, "rcx", "ecx", "cl", frame);
+                    break;
                 case IRType::I32:
                     os_ << "  mov ecx, DWORD PTR [rax]\n";
                     store_reg_to_vreg(dst, inst.type, "rcx", "ecx", "cl", frame);
@@ -234,21 +312,31 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                     os_ << "  mov rcx, QWORD PTR [rax]\n";
                     store_reg_to_vreg(dst, inst.type, "rcx", "ecx", "cl", frame);
                     break;
+                case IRType::F64:
+                    os_ << "  movsd xmm0, QWORD PTR [rax]\n";
+                    store_xmm_to_vreg(dst, "xmm0", frame);
+                    break;
                 default:
-                    os_ << "  mov ecx, DWORD PTR [rax]\n";
-                    store_reg_to_vreg(dst, inst.type, "rcx", "ecx", "cl", frame);
                     break;
             }
             break;
         }
         case Opcode::Store: {
             load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
-            load_operand_to_reg(inst.operands[1], "rcx", "ecx", "cl", frame);
             IRType val_t = inst.operands[1].type;
+            if (val_t == IRType::F64) {
+                load_operand_to_xmm(inst.operands[1], "xmm0", frame);
+                os_ << "  movsd QWORD PTR [rax], xmm0\n";
+                break;
+            }
+            load_operand_to_reg(inst.operands[1], "rcx", "ecx", "cl", frame);
             switch (val_t) {
                 case IRType::I1:
                 case IRType::I8:
                     os_ << "  mov BYTE PTR [rax], cl\n";
+                    break;
+                case IRType::I16:
+                    os_ << "  mov WORD PTR [rax], cx\n";
                     break;
                 case IRType::I32:
                     os_ << "  mov DWORD PTR [rax], ecx\n";
@@ -258,7 +346,6 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                     os_ << "  mov QWORD PTR [rax], rcx\n";
                     break;
                 default:
-                    os_ << "  mov DWORD PTR [rax], ecx\n";
                     break;
             }
             break;
@@ -306,11 +393,33 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
             }
             break;
         }
-        case Opcode::Shl:
-        case Opcode::AShr: {
+        case Opcode::UDiv:
+        case Opcode::URem: {
             load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
             load_operand_to_reg(inst.operands[1], "rcx", "ecx", "cl", frame);
-            const char* mnem = (inst.op == Opcode::Shl) ? "shl" : "sar";
+            os_ << "  xor edx, edx\n";
+            if (inst.type == IRType::I64) {
+                os_ << "  div rcx\n";
+            } else {
+                os_ << "  div ecx\n";
+            }
+            if (inst.op == Opcode::UDiv) {
+                store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax",
+                                  "al", frame);
+            } else {
+                store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rdx", "edx",
+                                  "dl", frame);
+            }
+            break;
+        }
+        case Opcode::Shl:
+        case Opcode::AShr:
+        case Opcode::LShr: {
+            load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+            load_operand_to_reg(inst.operands[1], "rcx", "ecx", "cl", frame);
+            const char* mnem = "shl";
+            if (inst.op == Opcode::AShr) mnem = "sar";
+            else if (inst.op == Opcode::LShr) mnem = "shr";
             if (inst.type == IRType::I64) {
                 os_ << "  " << mnem << " rax, cl\n";
             } else {
@@ -333,12 +442,40 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                               frame);
             break;
         }
+        case Opcode::FAdd:
+        case Opcode::FSub:
+        case Opcode::FMul:
+        case Opcode::FDiv: {
+            load_operand_to_xmm(inst.operands[0], "xmm0", frame);
+            load_operand_to_xmm(inst.operands[1], "xmm1", frame);
+            const char* mnem = "addsd";
+            if (inst.op == Opcode::FSub) mnem = "subsd";
+            else if (inst.op == Opcode::FMul) mnem = "mulsd";
+            else if (inst.op == Opcode::FDiv) mnem = "divsd";
+            os_ << "  " << mnem << " xmm0, xmm1\n";
+            store_xmm_to_vreg(static_cast<uint32_t>(inst.dst_vreg), "xmm0", frame);
+            break;
+        }
+        case Opcode::FNeg: {
+            load_operand_to_xmm(inst.operands[0], "xmm0", frame);
+            os_ << "  movq rax, xmm0\n";
+            os_ << "  mov rcx, 1\n";
+            os_ << "  shl rcx, 63\n";
+            os_ << "  xor rax, rcx\n";
+            os_ << "  movq xmm0, rax\n";
+            store_xmm_to_vreg(static_cast<uint32_t>(inst.dst_vreg), "xmm0", frame);
+            break;
+        }
         case Opcode::ICmpEq:
         case Opcode::ICmpNe:
         case Opcode::ICmpSLt:
         case Opcode::ICmpSLe:
         case Opcode::ICmpSGt:
-        case Opcode::ICmpSGe: {
+        case Opcode::ICmpSGe:
+        case Opcode::ICmpULt:
+        case Opcode::ICmpULe:
+        case Opcode::ICmpUGt:
+        case Opcode::ICmpUGe: {
             load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
             load_operand_to_reg(inst.operands[1], "rcx", "ecx", "cl", frame);
             if (inst.operands[0].type == IRType::I64 || inst.operands[0].type == IRType::Ptr) {
@@ -354,6 +491,10 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                 case Opcode::ICmpSLe: setcc = "setle"; break;
                 case Opcode::ICmpSGt: setcc = "setg"; break;
                 case Opcode::ICmpSGe: setcc = "setge"; break;
+                case Opcode::ICmpULt: setcc = "setb"; break;
+                case Opcode::ICmpULe: setcc = "setbe"; break;
+                case Opcode::ICmpUGt: setcc = "seta"; break;
+                case Opcode::ICmpUGe: setcc = "setae"; break;
                 default: break;
             }
             os_ << "  " << setcc << " al\n";
@@ -361,10 +502,52 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                               frame);
             break;
         }
+        case Opcode::FCmpEq:
+        case Opcode::FCmpNe:
+        case Opcode::FCmpLt:
+        case Opcode::FCmpLe:
+        case Opcode::FCmpGt:
+        case Opcode::FCmpGe: {
+            load_operand_to_xmm(inst.operands[0], "xmm0", frame);
+            load_operand_to_xmm(inst.operands[1], "xmm1", frame);
+            if (inst.op == Opcode::FCmpLt || inst.op == Opcode::FCmpLe) {
+                os_ << "  ucomisd xmm1, xmm0\n";
+                os_ << (inst.op == Opcode::FCmpLt ? "  seta al\n" : "  setae al\n");
+            } else if (inst.op == Opcode::FCmpGt || inst.op == Opcode::FCmpGe) {
+                os_ << "  ucomisd xmm0, xmm1\n";
+                os_ << (inst.op == Opcode::FCmpGt ? "  seta al\n" : "  setae al\n");
+            } else if (inst.op == Opcode::FCmpEq) {
+                os_ << "  ucomisd xmm0, xmm1\n";
+                os_ << "  sete al\n";
+                os_ << "  setnp cl\n";
+                os_ << "  and al, cl\n";
+            } else {
+                os_ << "  ucomisd xmm0, xmm1\n";
+                os_ << "  setne al\n";
+                os_ << "  setp cl\n";
+                os_ << "  or al, cl\n";
+            }
+            store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), IRType::I1, "rax", "eax", "al",
+                              frame);
+            break;
+        }
+        case Opcode::PtrAdd: {
+            load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+            load_operand_to_reg(inst.operands[1], "rcx", "ecx", "cl", frame);
+            os_ << "  add rax, rcx\n";
+            store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), IRType::Ptr, "rax", "eax", "al",
+                              frame);
+            break;
+        }
         case Opcode::ZExt: {
             load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
-            if (inst.operands[0].type == IRType::I1 || inst.operands[0].type == IRType::I8) {
+            IRType src_t = inst.operands[0].type;
+            if (src_t == IRType::I1 || src_t == IRType::I8) {
                 os_ << "  movzx eax, al\n";
+            } else if (src_t == IRType::I16) {
+                os_ << "  movzx eax, ax\n";
+            } else if (src_t == IRType::I32 && inst.type == IRType::I64) {
+                os_ << "  mov eax, eax\n";
             }
             store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax", "al",
                               frame);
@@ -372,7 +555,14 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
         }
         case Opcode::SExt: {
             load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
-            if (inst.type == IRType::I64 && inst.operands[0].type == IRType::I32) {
+            IRType src_t = inst.operands[0].type;
+            if (src_t == IRType::I1 || src_t == IRType::I8) {
+                if (inst.type == IRType::I64) os_ << "  movsx rax, al\n";
+                else os_ << "  movsx eax, al\n";
+            } else if (src_t == IRType::I16) {
+                if (inst.type == IRType::I64) os_ << "  movsx rax, ax\n";
+                else os_ << "  movsx eax, ax\n";
+            } else if (src_t == IRType::I32 && inst.type == IRType::I64) {
                 os_ << "  movsxd rax, eax\n";
             }
             store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax", "al",
@@ -400,23 +590,93 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                               frame);
             break;
         }
-        case Opcode::Call: {
-            // Stack args (index >= 4) placed at [rsp + 32 + (i - 4) * 8]
-            for (size_t i = 4; i < inst.operands.size(); ++i) {
-                load_operand_to_reg(inst.operands[i], "rax", "eax", "al", frame);
-                uint32_t slot_off = 32 + static_cast<uint32_t>((i - 4) * 8);
-                os_ << "  mov QWORD PTR [rsp + " << slot_off << "], rax\n";
+        case Opcode::SIToFP: {
+            load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+            IRType src_t = inst.operands[0].type;
+            if (src_t == IRType::I8) os_ << "  movsx eax, al\n";
+            else if (src_t == IRType::I16) os_ << "  movsx eax, ax\n";
+            if (src_t == IRType::I64) {
+                os_ << "  cvtsi2sd xmm0, rax\n";
+            } else {
+                os_ << "  cvtsi2sd xmm0, eax\n";
             }
-            // Register args (index 0..3) placed in rcx, rdx, r8, r9
+            store_xmm_to_vreg(static_cast<uint32_t>(inst.dst_vreg), "xmm0", frame);
+            break;
+        }
+        case Opcode::UIToFP: {
+            load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+            if (inst.operands[0].type == IRType::I64) {
+                os_ << "  cvtsi2sd xmm0, rax\n";
+            } else {
+                os_ << "  mov eax, eax\n";
+                os_ << "  cvtsi2sd xmm0, rax\n";
+            }
+            store_xmm_to_vreg(static_cast<uint32_t>(inst.dst_vreg), "xmm0", frame);
+            break;
+        }
+        case Opcode::FPToSI:
+        case Opcode::FPToUI: {
+            load_operand_to_xmm(inst.operands[0], "xmm0", frame);
+            if (inst.type == IRType::I64 || inst.op == Opcode::FPToUI) {
+                os_ << "  cvttsd2si rax, xmm0\n";
+            } else {
+                os_ << "  cvttsd2si eax, xmm0\n";
+            }
+            store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax", "al",
+                              frame);
+            break;
+        }
+        case Opcode::FloatToBool: {
+            load_operand_to_xmm(inst.operands[0], "xmm0", frame);
+            os_ << "  xorpd xmm1, xmm1\n";
+            os_ << "  ucomisd xmm0, xmm1\n";
+            os_ << "  setne al\n";
+            os_ << "  setp cl\n";
+            os_ << "  or al, cl\n";
+            store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), IRType::I1, "rax", "eax", "al",
+                              frame);
+            break;
+        }
+        case Opcode::PtrToInt: {
+            load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+            store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax", "al",
+                              frame);
+            break;
+        }
+        case Opcode::IntToPtr: {
+            load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+            store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), IRType::Ptr, "rax", "eax", "al",
+                              frame);
+            break;
+        }
+        case Opcode::Call: {
+            for (size_t i = 4; i < inst.operands.size(); ++i) {
+                uint32_t slot_off = 32 + static_cast<uint32_t>((i - 4) * 8);
+                if (inst.operands[i].type == IRType::F64) {
+                    load_operand_to_xmm(inst.operands[i], "xmm0", frame);
+                    os_ << "  movsd QWORD PTR [rsp + " << slot_off << "], xmm0\n";
+                } else {
+                    load_operand_to_reg(inst.operands[i], "rax", "eax", "al", frame);
+                    os_ << "  mov QWORD PTR [rsp + " << slot_off << "], rax\n";
+                }
+            }
             size_t reg_args = std::min<size_t>(inst.operands.size(), 4);
             for (size_t i = 0; i < reg_args; ++i) {
-                load_operand_to_reg(inst.operands[i], reg64_for_arg(i), reg32_for_arg(i),
-                                    reg8_for_arg(i), frame);
+                if (inst.operands[i].type == IRType::F64) {
+                    load_operand_to_xmm(inst.operands[i], xmm_for_arg(i), frame);
+                } else {
+                    load_operand_to_reg(inst.operands[i], reg64_for_arg(i), reg32_for_arg(i),
+                                        reg8_for_arg(i), frame);
+                }
             }
             os_ << "  call " << inst.callee_name << "\n";
             if (inst.dst_vreg >= 0 && inst.type != IRType::Void) {
-                store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax",
-                                  "al", frame);
+                if (inst.type == IRType::F64) {
+                    store_xmm_to_vreg(static_cast<uint32_t>(inst.dst_vreg), "xmm0", frame);
+                } else {
+                    store_reg_to_vreg(static_cast<uint32_t>(inst.dst_vreg), inst.type, "rax", "eax",
+                                      "al", frame);
+                }
             }
             break;
         }
@@ -433,7 +693,11 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
         }
         case Opcode::Ret: {
             if (!inst.operands.empty()) {
-                load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+                if (inst.operands[0].type == IRType::F64) {
+                    load_operand_to_xmm(inst.operands[0], "xmm0", frame);
+                } else {
+                    load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
+                }
             }
             os_ << "  mov rsp, rbp\n";
             os_ << "  pop rbp\n";

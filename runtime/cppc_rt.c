@@ -14,3 +14,13 @@ void __cppc_print_int(int x) {
     printf("%d\n", x);
     fflush(stdout);
 }
+
+void __cppc_print_double(double x) {
+    printf("%.4f\n", x);
+    fflush(stdout);
+}
+
+void __cppc_print_i64(long long x) {
+    printf("%lld\n", x);
+    fflush(stdout);
+}

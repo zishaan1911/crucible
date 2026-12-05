@@ -5,6 +5,8 @@
 #include "lex/token.hpp"
 
 #include <memory>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace cppc {
@@ -30,9 +32,15 @@ private:
     void synchronize_top_level();
     void synchronize_stmt();
 
-    bool starts_type() const;
-    std::unique_ptr<TypeExpr> parse_type();
+    bool starts_type(size_t offset = 0) const;
+    std::unique_ptr<TypeExpr> parse_base_type();
+    std::unique_ptr<TypeExpr> parse_ptr_ref_prefixes(std::unique_ptr<TypeExpr> base);
+    std::unique_ptr<TypeExpr> parse_array_suffixes(std::unique_ptr<TypeExpr> elem);
+    std::unique_ptr<TypeExpr> parse_type_id();
+
     void parse_top_level_into(TranslationUnit& tu, bool is_extern_c);
+    std::optional<TypeAliasDecl> parse_typedef_decl();
+    std::optional<TypeAliasDecl> parse_using_alias_decl();
     std::unique_ptr<FunctionDecl> parse_function_decl(bool is_extern_c);
 
     std::unique_ptr<BlockStmt> parse_block();
@@ -47,6 +55,8 @@ private:
     // Expressions (Pratt / precedence climbing)
     std::unique_ptr<Expr> parse_expr(int min_prec = 0);
     std::unique_ptr<Expr> parse_assignment_expr();
+    std::unique_ptr<Expr> parse_initializer();
+    std::unique_ptr<Expr> parse_init_list();
     std::unique_ptr<Expr> parse_unary_expr();
     std::unique_ptr<Expr> parse_postfix_expr();
     std::unique_ptr<Expr> parse_primary_expr();
@@ -54,6 +64,7 @@ private:
     std::vector<Token> tokens_;
     DiagnosticEngine& diags_;
     size_t pos_ = 0;
+    std::unordered_set<std::string> known_type_names_;
 };
 
 }  // namespace cppc
