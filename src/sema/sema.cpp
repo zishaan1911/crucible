@@ -3103,7 +3103,8 @@ bool Sema::deduce_template_args(const FunctionDecl* tmpl,
 
     std::unordered_set<std::string> type_names;
     std::unordered_set<std::string> nontype_names;
-    for (const auto& tp : tmpl->template_params) {
+    for (size_t i = explicit_args.size(); i < tmpl->template_params.size(); ++i) {
+        const auto& tp = tmpl->template_params[i];
         if (tp.kind == TemplateParam::Kind::Type) type_names.insert(tp.name);
         else nontype_names.insert(tp.name);
     }
