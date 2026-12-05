@@ -203,6 +203,7 @@ void IRBuilder::collect_decls(
         build_global(*gv, mod);
     }
     for (const auto& sd : structs) {
+        if (!sd->template_params.empty()) continue;
         if (sd->resolved_type && sd->resolved_type->has_vptr() &&
             !sd->resolved_type->vtable_symbol().empty()) {
             const StructType* st = sd->resolved_type;
@@ -237,6 +238,7 @@ void IRBuilder::collect_decls(
         }
     }
     for (const auto& fn : functions) {
+        if (!fn->template_params.empty()) continue;
         auto it = unique_fns.find(fn->mangled_name);
         if (it == unique_fns.end()) {
             unique_fns.emplace(fn->mangled_name, fn.get());
@@ -260,6 +262,10 @@ IRModule IRBuilder::build(const TranslationUnit& tu) {
     std::unordered_map<std::string, const FunctionDecl*> unique_fns;
     std::vector<std::string> order;
     collect_decls(tu.structs, tu.globals, tu.functions, tu.namespaces, mod, unique_fns, order);
+    std::vector<std::unique_ptr<GlobalVarDecl>> no_globals;
+    std::vector<std::unique_ptr<NamespaceDecl>> no_ns;
+    collect_decls(tu.instantiated_structs, no_globals, tu.instantiated_functions, no_ns, mod,
+                  unique_fns, order);
 
     for (const auto& name : order) {
         mod.functions.emplace_back();
@@ -1754,12 +1760,19 @@ Operand IRBuilder::lower_expr(const Expr& expr) {
         const auto* st =
             expr.resolved_type ? dynamic_cast<const StructType*>(expr.resolved_type->unqualified())
                                : nullptr;
-        uint32_t sz = st ? st->size_bytes() : 8;
-        uint32_t al = st ? st->align_bytes() : 8;
+        if (!st) {
+            if (ce->args.empty()) {
+                return zero_const(map_type(expr.resolved_type));
+            }
+            return coerce_to(lower_expr(*ce->args[0]), ce->args[0]->resolved_type,
+                             expr.resolved_type);
+        }
+        uint32_t sz = st->size_bytes();
+        uint32_t al = st->align_bytes();
         uint32_t tmp = create_entry_alloca(IRType::Ptr, sz, al);
         Operand ptr = Operand::vreg(tmp, IRType::Ptr);
         lower_struct_expr(*ce, ptr);
-        if (st && st->effective_destructor()) {
+        if (st->effective_destructor()) {
             temp_dtors_.push_back(DestructibleVar{tmp, st});
         }
         return ptr;
