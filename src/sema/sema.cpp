@@ -1311,16 +1311,31 @@ void Sema::analyze_function(FunctionDecl& fn) {
             }
             if (auto* sub_st = dynamic_cast<const StructType*>(fi->type->unqualified())) {
                 if (!sub_st->ctors().empty()) {
-                    mi.resolved_ctor =
-                        resolve_overload(sub_st->ctors(), mi.args, arg_ts, mi.span, sub_st->name());
+                    if (mi.args.size() == 1 && arg_ts[0]->base_type() == sub_st) {
+                        FunctionDecl* found = resolve_overload(
+                            sub_st->ctors(), mi.args, arg_ts, mi.span, sub_st->name(), false);
+                        if (found) {
+                            check_access(to_sema_access(found->access), sub_st, mi.span,
+                                         sub_st->name());
+                            mi.resolved_ctor = found;
+                        }
+                    } else {
+                        FunctionDecl* found = resolve_overload(sub_st->ctors(), mi.args, arg_ts,
+                                                               mi.span, sub_st->name());
+                        if (found) {
+                            check_access(to_sema_access(found->access), sub_st, mi.span,
+                                         sub_st->name());
+                            mi.resolved_ctor = found;
+                        }
+                    }
                 } else if (mi.args.size() == 1 &&
                            !is_assignable(fi->type, arg_ts[0])) {
                     diags_.error(mi.span, "incompatible member initializer for '" + mi.field_name + "'");
                 }
             } else {
-                if (mi.args.size() != 1) {
-                    diags_.error(mi.span, "scalar member initializer requires 1 argument");
-                } else if (!is_assignable(fi->type, arg_ts[0])) {
+                if (mi.args.size() > 1) {
+                    diags_.error(mi.span, "scalar member initializer takes at most 1 argument");
+                } else if (mi.args.size() == 1 && !is_assignable(fi->type, arg_ts[0])) {
                     diags_.error(mi.span, "cannot initialize field '" + mi.field_name +
                                               "' of type '" + fi->type->to_string() + "' with '" +
                                               arg_ts[0]->to_string() + "'");
@@ -1618,31 +1633,18 @@ void Sema::analyze_var_decl(VarDeclStmt& decl) {
                     }
                 } else if (var_type->is_array()) {
                     diags_.error(item.init->span, "array must be initialized with brace list");
-                } else if (st && !st->ctors().empty() && init_type->base_type() != st) {
-                    // Single-argument converting constructor
-                    std::vector<std::unique_ptr<Expr>> one_arg;
+                } else if (st && !st->ctors().empty()) {
+                    std::vector<const Expr*> one_expr{item.init.get()};
                     std::vector<const Type*> one_type{init_type};
-                    // Use non-empty ctor check without moving item.init
-                    FunctionDecl* found_ctor = nullptr;
-                    for (FunctionDecl* ctor : st->ctors()) {
-                        const auto* ft = dynamic_cast<const FunctionType*>(ctor->resolved_type);
-                        if (!ft || ft->params().empty()) continue;
-                        size_t min_p = ft->params().size();
-                        while (min_p > 0 && ctor->params[min_p - 1].default_value != nullptr) {
-                            --min_p;
-                        }
-                        if (min_p <= 1 && is_assignable(ft->params()[0], init_type)) {
-                            found_ctor = ctor;
-                            break;
-                        }
-                    }
-                    if (!found_ctor) {
-                        diags_.error(item.init->span, "cannot convert '" + init_type->to_string() +
-                                                          "' to '" + st->to_string() + "'");
-                    } else {
+                    FunctionDecl* found_ctor = resolve_overload_exprs(
+                        st->ctors(), one_expr, one_type, item.init->span, st->name(), false);
+                    if (found_ctor) {
                         check_access(to_sema_access(found_ctor->access), st, item.init->span,
                                      st->name());
                         item.resolved_ctor = found_ctor;
+                    } else if (init_type->base_type() != st && !is_assignable(var_type, init_type)) {
+                        diags_.error(item.init->span, "cannot convert '" + init_type->to_string() +
+                                                          "' to '" + st->to_string() + "'");
                     }
                 } else if (!is_assignable(var_type, init_type)) {
                     diags_.error(item.init->span,
