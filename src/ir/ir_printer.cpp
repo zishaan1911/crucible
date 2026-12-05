@@ -15,24 +15,50 @@ const char* opcode_name(Opcode op) {
         case Opcode::Sub: return "sub";
         case Opcode::Mul: return "mul";
         case Opcode::SDiv: return "sdiv";
+        case Opcode::UDiv: return "udiv";
         case Opcode::SRem: return "srem";
+        case Opcode::URem: return "urem";
         case Opcode::And: return "and";
         case Opcode::Or: return "or";
         case Opcode::Xor: return "xor";
         case Opcode::Shl: return "shl";
         case Opcode::AShr: return "ashr";
+        case Opcode::LShr: return "lshr";
         case Opcode::Neg: return "neg";
         case Opcode::BitNot: return "bitnot";
+        case Opcode::FAdd: return "fadd";
+        case Opcode::FSub: return "fsub";
+        case Opcode::FMul: return "fmul";
+        case Opcode::FDiv: return "fdiv";
+        case Opcode::FNeg: return "fneg";
         case Opcode::ICmpEq: return "icmp eq";
         case Opcode::ICmpNe: return "icmp ne";
         case Opcode::ICmpSLt: return "icmp slt";
         case Opcode::ICmpSLe: return "icmp sle";
         case Opcode::ICmpSGt: return "icmp sgt";
         case Opcode::ICmpSGe: return "icmp sge";
+        case Opcode::ICmpULt: return "icmp ult";
+        case Opcode::ICmpULe: return "icmp ule";
+        case Opcode::ICmpUGt: return "icmp ugt";
+        case Opcode::ICmpUGe: return "icmp uge";
+        case Opcode::FCmpEq: return "fcmp eq";
+        case Opcode::FCmpNe: return "fcmp ne";
+        case Opcode::FCmpLt: return "fcmp lt";
+        case Opcode::FCmpLe: return "fcmp le";
+        case Opcode::FCmpGt: return "fcmp gt";
+        case Opcode::FCmpGe: return "fcmp ge";
+        case Opcode::PtrAdd: return "ptradd";
         case Opcode::ZExt: return "zext";
         case Opcode::SExt: return "sext";
         case Opcode::Trunc: return "trunc";
         case Opcode::IntToBool: return "int_to_bool";
+        case Opcode::SIToFP: return "sitofp";
+        case Opcode::UIToFP: return "uitofp";
+        case Opcode::FPToSI: return "fptosi";
+        case Opcode::FPToUI: return "fptoui";
+        case Opcode::FloatToBool: return "float_to_bool";
+        case Opcode::PtrToInt: return "ptrtoint";
+        case Opcode::IntToPtr: return "inttoptr";
         case Opcode::Call: return "call";
         case Opcode::Br: return "br";
         case Opcode::CondBr: return "cond_br";
@@ -54,6 +80,9 @@ void print_operand(const Operand& op, std::ostream& os) {
             break;
         case Operand::Kind::ConstBool:
             os << "i1 " << (op.bool_val ? "true" : "false");
+            break;
+        case Operand::Kind::ConstFloat:
+            os << "f64 " << op.float_val;
             break;
     }
 }
