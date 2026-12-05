@@ -6,21 +6,26 @@
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace cppc {
 
 class X64Emitter {
 public:
-    static std::string emit_module(const IRModule& mod);
-    static void emit_module(const IRModule& mod, std::ostream& os);
+    static std::string emit_module(const IRModule& mod, int opt_level = 0);
+    static void emit_module(const IRModule& mod, std::ostream& os, int opt_level = 0);
 
 private:
-    explicit X64Emitter(std::ostream& os) : os_(os) {}
+    explicit X64Emitter(std::ostream& os, int opt_level = 0)
+        : os_(os), opt_level_(opt_level) {}
 
     struct FrameLayout {
+        std::vector<int> vreg_phys_reg;          // -1 = stack spill, >= 0 = callee-saved reg index
         std::vector<int32_t> vreg_rbp_offset;    // negative offset from rbp
         std::vector<int32_t> alloca_rbp_offset;  // indexed by vreg_id of Alloca dst
+        std::vector<std::pair<int, int32_t>> saved_gprs;
+        std::vector<std::pair<int, int32_t>> saved_xmms;
         uint32_t frame_size = 32;
     };
 
@@ -41,6 +46,7 @@ private:
     std::string block_label(size_t fn_index, const IRFunction& fn, int32_t bb_id) const;
 
     std::ostream& os_;
+    int opt_level_ = 0;
     std::vector<uint64_t> f64_consts_;
     std::unordered_map<uint64_t, uint32_t> f64_map_;
 };
