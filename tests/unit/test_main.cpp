@@ -546,6 +546,59 @@ CPPC_TEST(inheritance_layout_and_vtable) {
     }
 }
 
+TEST(templates_deduction_and_instantiation) {
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "tmpl_ok.cpp",
+            "template <typename T>\n"
+            "T max_val(T a, T b) { return a > b ? a : b; }\n"
+            "template <typename T, int N>\n"
+            "struct FixedArray {\n"
+            "  T data[N];\n"
+            "  int size() const { return N; }\n"
+            "};\n"
+            "template <typename T>\n"
+            "struct Box {\n"
+            "  T value;\n"
+            "};\n"
+            "int main() {\n"
+            "  int x = max_val(3, 7);\n"
+            "  double y = max_val<double>(2, 3.5);\n"
+            "  FixedArray<int, 4> arr;\n"
+            "  Box<Box<int>> nested;\n"
+            "  nested.value.value = x + arr.size() + (int)y;\n"
+            "  return nested.value.value;\n"
+            "}\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        CPPC_ASSERT(!diags.has_errors());
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(sema.analyze(*tu));
+        CPPC_ASSERT_EQ(tu->instantiated_functions.size(), 2u);
+        CPPC_ASSERT_EQ(tu->instantiated_structs.size(), 3u);
+    }
+    {
+        SourceManager sm;
+        uint32_t id = sm.add_virtual_file(
+            "tmpl_bad_deduce.cpp",
+            "template <typename T>\n"
+            "T max_val(T a, T b) { return a > b ? a : b; }\n"
+            "int main() { return (int)max_val(1, 2.5); }\n");
+        DiagnosticEngine diags(sm);
+        Lexer lex(sm, id, diags);
+        Parser parser(lex.tokenize_all(), diags);
+        auto tu = parser.parse_translation_unit();
+        TypeArena types;
+        Sema sema(types, diags);
+        CPPC_ASSERT(!sema.analyze(*tu));
+        CPPC_ASSERT_EQ(diags.error_count(), 1u);
+    }
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }
