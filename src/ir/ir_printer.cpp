@@ -62,6 +62,7 @@ const char* opcode_name(Opcode op) {
         case Opcode::PtrToInt: return "ptrtoint";
         case Opcode::IntToPtr: return "inttoptr";
         case Opcode::Call: return "call";
+        case Opcode::CallIndirect: return "call_indirect";
         case Opcode::Br: return "br";
         case Opcode::CondBr: return "cond_br";
         case Opcode::Ret: return "ret";
@@ -133,6 +134,16 @@ void print_inst(const Instruction& inst, const IRFunction& fn, std::ostream& os)
             }
             os << ")";
             break;
+        case Opcode::CallIndirect:
+            os << " " << ir_type_name(inst.type) << " ";
+            if (!inst.operands.empty()) print_operand(inst.operands[0], os);
+            os << "(";
+            for (size_t i = 1; i < inst.operands.size(); ++i) {
+                if (i > 1) os << ", ";
+                print_operand(inst.operands[i], os);
+            }
+            os << ")";
+            break;
         case Opcode::Br:
             os << " %" << fn.blocks[inst.target_true].label;
             break;
@@ -171,7 +182,16 @@ void IRPrinter::print(const IRModule& mod, std::ostream& os) {
     }
     for (const auto& g : mod.globals) {
         os << "@" << g.name << " = global size " << g.size_bytes << ", align " << g.align_bytes
-           << (g.is_zero_init ? " zeroinit" : " initialized") << "\n";
+           << (g.is_zero_init ? " zeroinit" : " initialized");
+        if (!g.init_symbols.empty()) {
+            os << " vtable [";
+            for (size_t i = 0; i < g.init_symbols.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << (g.init_symbols[i].empty() ? "null" : ("@" + g.init_symbols[i]));
+            }
+            os << "]";
+        }
+        os << "\n";
     }
     if ((!mod.strings.empty() || !mod.globals.empty()) && !mod.functions.empty()) {
         os << "\n";
