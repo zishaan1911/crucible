@@ -650,7 +650,8 @@ CPPC_TEST(modern_cpp_auto_enum_lambda) {
             "int main() {\n"
             "  int secret = 7;\n"
             "  auto bad = []() { return secret; };\n"
-            "  return bad();\n"
+            "  (void)bad;\n"
+            "  return 0;\n"
             "}\n");
         DiagnosticEngine diags(sm);
         Lexer lex(sm, id, diags);
