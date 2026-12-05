@@ -181,8 +181,8 @@ private:
 
 class FunctionType : public Type {
 public:
-    FunctionType(const Type* ret, std::vector<const Type*> params)
-        : return_type_(ret), params_(std::move(params)) {}
+    FunctionType(const Type* ret, std::vector<const Type*> params, bool is_variadic = false)
+        : return_type_(ret), params_(std::move(params)), is_variadic_(is_variadic) {}
 
     TypeKind kind() const override { return TypeKind::Function; }
     std::string to_string() const override;
@@ -191,10 +191,12 @@ public:
 
     const Type* return_type() const { return return_type_; }
     const std::vector<const Type*>& params() const { return params_; }
+    bool is_variadic() const { return is_variadic_; }
 
 private:
     const Type* return_type_;
     std::vector<const Type*> params_;
+    bool is_variadic_ = false;
 };
 
 class TypeArena {
@@ -221,7 +223,8 @@ public:
     const PointerType* get_pointer_type(const Type* pointee);
     const ReferenceType* get_reference_type(const Type* pointee);
     const ArrayType* get_array_type(const Type* elem, uint64_t count);
-    const FunctionType* get_function_type(const Type* ret, std::vector<const Type*> params);
+    const FunctionType* get_function_type(const Type* ret, std::vector<const Type*> params,
+                                          bool is_variadic = false);
 
 private:
     std::unique_ptr<BuiltinType> error_;
