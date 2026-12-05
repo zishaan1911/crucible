@@ -68,12 +68,62 @@ void X64Emitter::emit_module(const IRModule& mod, std::ostream& os) {
     emitter.collect_constants(mod);
 
     os << ".intel_syntax noprefix\n";
-    if (!emitter.f64_consts_.empty()) {
+    if (!emitter.f64_consts_.empty() || !mod.strings.empty()) {
         os << ".section .rdata,\"dr\"\n";
-        os << ".align 8\n";
-        for (size_t i = 0; i < emitter.f64_consts_.size(); ++i) {
-            os << ".LC_f64_" << i << ":\n";
-            os << "  .quad 0x" << std::hex << emitter.f64_consts_[i] << std::dec << "\n";
+        if (!emitter.f64_consts_.empty()) {
+            os << ".align 8\n";
+            for (size_t i = 0; i < emitter.f64_consts_.size(); ++i) {
+                os << ".LC_f64_" << i << ":\n";
+                os << "  .quad 0x" << std::hex << emitter.f64_consts_[i] << std::dec << "\n";
+            }
+        }
+        for (const auto& s : mod.strings) {
+            os << s.label << ":\n";
+            os << "  .byte ";
+            for (unsigned char ch : s.value) {
+                os << static_cast<unsigned int>(ch) << ", ";
+            }
+            os << "0\n";
+        }
+        os << "\n";
+    }
+
+    bool any_data = false;
+    bool any_bss = false;
+    for (const auto& g : mod.globals) {
+        if (g.is_zero_init) any_bss = true;
+        else any_data = true;
+    }
+    if (any_data) {
+        os << ".data\n";
+        for (const auto& g : mod.globals) {
+            if (g.is_zero_init) continue;
+            os << ".globl " << g.name << "\n";
+            os << ".balign " << g.align_bytes << "\n";
+            os << g.name << ":\n";
+            if (!g.init_str_label.empty()) {
+                os << "  .quad " << g.init_str_label << "\n";
+            } else if (!g.init_bytes.empty()) {
+                os << "  .byte ";
+                for (size_t b = 0; b < g.init_bytes.size(); ++b) {
+                    if (b > 0) os << ", ";
+                    os << static_cast<unsigned int>(g.init_bytes[b]);
+                }
+                os << "\n";
+            } else {
+                os << "  .zero " << g.size_bytes << "\n";
+            }
+        }
+        os << "\n";
+    }
+    if (any_bss) {
+        os << ".bss\n";
+        for (const auto& g : mod.globals) {
+            if (!g.is_zero_init) continue;
+            os << ".globl " << g.name << "\n";
+            os << ".balign " << g.align_bytes << "\n";
+            os << g.name << ":\n";
+            os << "  .zero " << g.size_bytes << "\n";
         }
         os << "\n";
     }
@@ -287,6 +337,12 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
             uint32_t dst = static_cast<uint32_t>(inst.dst_vreg);
             int32_t buf_off = frame.alloca_rbp_offset[dst];
             os_ << "  lea rax, [rbp - " << buf_off << "]\n";
+            store_reg_to_vreg(dst, IRType::Ptr, "rax", "eax", "al", frame);
+            break;
+        }
+        case Opcode::GlobalAddr: {
+            uint32_t dst = static_cast<uint32_t>(inst.dst_vreg);
+            os_ << "  lea rax, [rip + " << inst.symbol_name << "]\n";
             store_reg_to_vreg(dst, IRType::Ptr, "rax", "eax", "al", frame);
             break;
         }
@@ -664,6 +720,10 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
             for (size_t i = 0; i < reg_args; ++i) {
                 if (inst.operands[i].type == IRType::F64) {
                     load_operand_to_xmm(inst.operands[i], xmm_for_arg(i), frame);
+                    if (inst.is_variadic) {
+                        // Win64 ABI requires variadic float args in both XMMn and matching GPR
+                        os_ << "  movq " << reg64_for_arg(i) << ", " << xmm_for_arg(i) << "\n";
+                    }
                 } else {
                     load_operand_to_reg(inst.operands[i], reg64_for_arg(i), reg32_for_arg(i),
                                         reg8_for_arg(i), frame);
