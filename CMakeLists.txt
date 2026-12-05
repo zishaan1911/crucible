@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(cppc_lib STATIC
     src/common/source_manager.cpp
     src/common/diagnostics.cpp
+    src/preprocess/preprocessor.cpp
     src/lex/lexer.cpp
     src/ast/ast_printer.cpp
     src/parse/parser.cpp
@@ -60,7 +61,7 @@ add_executable(cppc_e2e_tests
 add_dependencies(cppc_e2e_tests cppc)
 target_compile_definitions(cppc_e2e_tests PRIVATE
     CPPC_EXE_PATH="$<TARGET_FILE:cppc>"
-    CPPC_E2E_DIR="${CMAKE_SOURCE_DIR}/tests/e2e/cases/01_basic"
+    CPPC_E2E_DIR="${CMAKE_SOURCE_DIR}/tests/e2e/cases"
 )
 target_compile_options(cppc_e2e_tests PRIVATE -Wall -Wextra -Wpedantic)
 
