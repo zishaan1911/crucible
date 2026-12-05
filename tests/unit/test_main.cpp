@@ -546,7 +546,7 @@ CPPC_TEST(inheritance_layout_and_vtable) {
     }
 }
 
-TEST(templates_deduction_and_instantiation) {
+CPPC_TEST(templates_deduction_and_instantiation) {
     {
         SourceManager sm;
         uint32_t id = sm.add_virtual_file(
