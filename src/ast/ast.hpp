@@ -207,7 +207,7 @@ struct NewExpr : Expr {
     std::unique_ptr<Expr> array_size;
     std::vector<std::unique_ptr<Expr>> args;
     bool has_parens = false;
-    TypePtr elem_type;
+    const Type* elem_type = nullptr;
     FunctionDecl* resolved_ctor = nullptr;
 
     NewExpr(SourceSpan s, std::unique_ptr<TypeExpr> t, std::unique_ptr<Expr> arr_sz,
@@ -223,7 +223,7 @@ struct NewExpr : Expr {
 struct DeleteExpr : Expr {
     std::unique_ptr<Expr> expr;
     bool is_array = false;
-    TypePtr elem_type;
+    const Type* elem_type = nullptr;
     FunctionDecl* resolved_dtor = nullptr;
 
     DeleteExpr(SourceSpan s, std::unique_ptr<Expr> e, bool arr)
