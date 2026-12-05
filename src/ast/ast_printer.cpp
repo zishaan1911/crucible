@@ -66,9 +66,9 @@ void ASTPrinter::print(const TranslationUnit& tu, std::ostream& os) {
     printer.depth_ = 1;
     for (const auto& al : tu.aliases) {
         printer.indent();
-        os_ << "TypeAlias " << al.name << " = ";
+        os << "TypeAlias " << al.name << " = ";
         printer.print_type(al.target_type.get());
-        os_ << "\n";
+        os << "\n";
     }
     for (const auto& fn : tu.functions) {
         printer.print_function(*fn);
