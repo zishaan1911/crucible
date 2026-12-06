@@ -1,5 +1,12 @@
 #include "preprocess/preprocessor.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -683,6 +690,18 @@ std::optional<std::string> Preprocessor::resolve_include_path(const std::string&
             return candidate.string();
         }
     }
+#ifdef _WIN32
+    {
+        char exe_buf[MAX_PATH];
+        DWORD len = GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            fs::path rel_inc = fs::path(exe_buf).parent_path() / "include" / header;
+            if (fs::exists(rel_inc, ec) && fs::is_regular_file(rel_inc, ec)) {
+                return rel_inc.string();
+            }
+        }
+    }
+#endif
     fs::path builtin_inc = fs::path(CPPC_INCLUDE_DIR) / header;
     if (fs::exists(builtin_inc, ec) && fs::is_regular_file(builtin_inc, ec)) {
         return builtin_inc.string();

@@ -47,6 +47,9 @@ add_executable(cppc
 )
 target_link_libraries(cppc PRIVATE cppc_lib)
 target_compile_options(cppc PRIVATE -Wall -Wextra -Wpedantic)
+if(MINGW)
+    target_link_options(cppc PRIVATE -static -static-libgcc -static-libstdc++)
+endif()
 
 enable_testing()
 

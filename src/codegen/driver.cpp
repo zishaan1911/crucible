@@ -157,6 +157,17 @@ DriverResult Driver::assemble_and_link(const std::string& asm_text, const std::s
                           &gcc_out, &gcc_err);
     } else {
         std::string rt_path = CPPC_RUNTIME_C_PATH;
+        {
+            char exe_buf[MAX_PATH];
+            DWORD len = GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
+            std::error_code rt_ec;
+            if (len > 0 && len < MAX_PATH) {
+                fs::path rel_rt = fs::path(exe_buf).parent_path() / "runtime" / "cppc_rt.c";
+                if (fs::exists(rel_rt, rt_ec) && fs::is_regular_file(rel_rt, rt_ec)) {
+                    rt_path = rel_rt.string();
+                }
+            }
+        }
         res = run_process("gcc",
                           {"-x", "assembler", asm_path.string(), "-x", "c", rt_path, "-o",
                            output_path},
