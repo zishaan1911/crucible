@@ -1,9 +1,12 @@
 #include "test_framework.hpp"
 
 #include "ast/ast_printer.hpp"
+#include "codegen/regalloc.hpp"
+#include "codegen/x64_emitter.hpp"
 #include "common/diagnostics.hpp"
 #include "common/source_manager.hpp"
 #include "ir/ir_builder.hpp"
+#include "ir/ir_optimizer.hpp"
 #include "ir/ir_printer.hpp"
 #include "ir/ir_verifier.hpp"
 #include "lex/lexer.hpp"
@@ -662,6 +665,102 @@ CPPC_TEST(modern_cpp_auto_enum_lambda) {
         CPPC_ASSERT(!sema.analyze(*tu));
         CPPC_ASSERT_EQ(diags.error_count(), 1u);
     }
+}
+
+CPPC_TEST(ir_optimizer_passes) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file(
+        "opt_test.cpp",
+        "int main() {\n"
+        "  int a = 2 + 3 * 4;\n"
+        "  int b = a + 0;\n"
+        "  if (false) { b = 999; }\n"
+        "  int dead = b * 7;\n"
+        "  return b;\n"
+        "}\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    TypeArena types;
+    Sema sema(types, diags);
+    CPPC_ASSERT(sema.analyze(*tu));
+
+    IRBuilder builder;
+    IRModule mod = builder.build(*tu);
+    std::string err;
+    CPPC_ASSERT(IRVerifier::verify(mod, &err));
+
+    auto count_insts = [](const IRFunction& fn) {
+        size_t n = 0;
+        for (const auto& bb : fn.blocks) n += bb.insts.size();
+        return n;
+    };
+    size_t before_blocks = mod.functions[0].blocks.size();
+    size_t before_insts = count_insts(mod.functions[0]);
+
+    IROptimizer::optimize(mod);
+    CPPC_ASSERT(IRVerifier::verify(mod, &err));
+
+    const IRFunction& main_fn = mod.functions[0];
+    CPPC_ASSERT(main_fn.blocks.size() < before_blocks);
+    CPPC_ASSERT(count_insts(main_fn) < before_insts);
+    CPPC_ASSERT_EQ(main_fn.blocks.size(), 1u);
+    CPPC_ASSERT_EQ(main_fn.blocks[0].insts.size(), 1u);
+    CPPC_ASSERT(main_fn.blocks[0].insts[0].op == Opcode::Ret);
+    CPPC_ASSERT(main_fn.blocks[0].insts[0].operands[0].kind == Operand::Kind::ConstInt);
+    CPPC_ASSERT_EQ(main_fn.blocks[0].insts[0].operands[0].int_val, 14);
+}
+
+CPPC_TEST(linear_scan_regalloc) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file(
+        "regalloc_test.cpp",
+        "int compute(int x) {\n"
+        "  int a = x + 1, b = x + 2, c = x + 3, d = x + 4;\n"
+        "  int e = x + 5, f = x + 6, g = x + 7, h = x + 8, i = x + 9;\n"
+        "  return a + b + c + d + e + f + g + h + i;\n"
+        "}\n"
+        "int main() { return compute(1); }\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    TypeArena types;
+    Sema sema(types, diags);
+    CPPC_ASSERT(sema.analyze(*tu));
+
+    IRBuilder builder;
+    IRModule mod = builder.build(*tu);
+    IROptimizer::optimize(mod);
+    std::string err;
+    CPPC_ASSERT(IRVerifier::verify(mod, &err));
+
+    RegAllocResult ra = LinearScanRegAlloc::allocate(mod.functions[0]);
+    CPPC_ASSERT(!ra.used_gprs.empty());
+    bool any_allocated = false;
+    bool any_spilled = false;
+    for (uint32_t v = 0; v < mod.functions[0].next_vreg; ++v) {
+        if (!ra.vreg_defined[v]) continue;
+        if (ra.vreg_phys_reg[v] >= 0) any_allocated = true;
+        else any_spilled = true;
+    }
+    CPPC_ASSERT(any_allocated);
+    CPPC_ASSERT(any_spilled);
+
+    std::string asm_o0 = X64Emitter::emit_module(mod, 0);
+    std::string asm_o1 = X64Emitter::emit_module(mod, 1);
+    auto count_substr = [](const std::string& s, const std::string& sub) {
+        size_t cnt = 0;
+        size_t pos = 0;
+        while ((pos = s.find(sub, pos)) != std::string::npos) {
+            ++cnt;
+            pos += sub.size();
+        }
+        return cnt;
+    };
+    CPPC_ASSERT(asm_o1.find("rbx") != std::string::npos);
+    CPPC_ASSERT(count_substr(asm_o1, "[rbp - ") < count_substr(asm_o0, "[rbp - "));
 }
 
 int main() {

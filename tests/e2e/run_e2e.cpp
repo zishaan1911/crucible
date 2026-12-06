@@ -196,8 +196,8 @@ int main() {
         std::error_code ec;
         fs::remove(out_exe, ec);
 
-        ProcResult comp = run_proc(cppc_exe, {f.string(), "-o", out_exe.string()});
         if (spec.expect_compile_error) {
+            ProcResult comp = run_proc(cppc_exe, {f.string(), "-o", out_exe.string()});
             if (comp.exit_code == 0) {
                 std::cerr << "[FAIL] " << name << ": expected compile error, but succeeded\n";
                 ++failed;
@@ -211,29 +211,39 @@ int main() {
             continue;
         }
 
-        if (comp.exit_code != 0) {
-            std::cerr << "[FAIL] " << name << ": compile failed:\n" << comp.err << "\n";
-            ++failed;
-            continue;
-        }
+        const char* opt_flags[2] = {"-O0", "-O1"};
+        bool all_ok = true;
+        for (const char* opt : opt_flags) {
+            std::string opt_tag = (std::string(opt) == "-O1") ? "_O1" : "_O0";
+            fs::path opt_exe =
+                tmp_dir / (std::to_string(idx) + "_" + f.stem().string() + opt_tag + ".exe");
+            fs::remove(opt_exe, ec);
+            ProcResult comp = run_proc(cppc_exe, {opt, f.string(), "-o", opt_exe.string()});
+            if (comp.exit_code != 0) {
+                std::cerr << "[FAIL] " << name << " (" << opt << "): compile failed:\n"
+                          << comp.err << "\n";
+                all_ok = false;
+                break;
+            }
+            ProcResult run = run_proc(opt_exe.string(), {});
+            fs::remove(opt_exe, ec);
 
-        ProcResult run = run_proc(out_exe.string(), {});
-        fs::remove(out_exe, ec);
-
-        bool ok = true;
-        if (spec.has_exit && run.exit_code != spec.expected_exit) {
-            std::cerr << "[FAIL] " << name << ": expected exit " << spec.expected_exit
-                      << ", got " << run.exit_code << "\n";
-            ok = false;
+            if (spec.has_exit && run.exit_code != spec.expected_exit) {
+                std::cerr << "[FAIL] " << name << " (" << opt << "): expected exit "
+                          << spec.expected_exit << ", got " << run.exit_code << "\n";
+                all_ok = false;
+                break;
+            }
+            if (spec.has_stdout && run.out != spec.expected_stdout) {
+                std::cerr << "[FAIL] " << name << " (" << opt << "): stdout mismatch.\nExpected:\n"
+                          << spec.expected_stdout << "Actual:\n"
+                          << run.out << "\n";
+                all_ok = false;
+                break;
+            }
         }
-        if (spec.has_stdout && run.out != spec.expected_stdout) {
-            std::cerr << "[FAIL] " << name << ": stdout mismatch.\nExpected:\n"
-                      << spec.expected_stdout << "Actual:\n"
-                      << run.out << "\n";
-            ok = false;
-        }
-        if (ok) {
-            std::cout << "[PASS] " << name << "\n";
+        if (all_ok) {
+            std::cout << "[PASS] " << name << " (-O0, -O1)\n";
             ++passed;
         } else {
             ++failed;

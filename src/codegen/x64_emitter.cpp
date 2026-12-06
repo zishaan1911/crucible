@@ -1,4 +1,5 @@
 #include "codegen/x64_emitter.hpp"
+#include "codegen/regalloc.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -55,16 +56,41 @@ const char* xmm_for_arg(size_t idx) {
     }
 }
 
+const char* phys_gpr64(int idx) {
+    static const char* const kRegs[7] = {"rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"};
+    return (idx >= 0 && idx < 7) ? kRegs[idx] : nullptr;
+}
+
+const char* phys_gpr32(int idx) {
+    static const char* const kRegs[7] = {"ebx", "esi", "edi", "r12d", "r13d", "r14d", "r15d"};
+    return (idx >= 0 && idx < 7) ? kRegs[idx] : nullptr;
+}
+
+const char* phys_gpr16(int idx) {
+    static const char* const kRegs[7] = {"bx", "si", "di", "r12w", "r13w", "r14w", "r15w"};
+    return (idx >= 0 && idx < 7) ? kRegs[idx] : nullptr;
+}
+
+const char* phys_gpr8(int idx) {
+    static const char* const kRegs[7] = {"bl", "sil", "dil", "r12b", "r13b", "r14b", "r15b"};
+    return (idx >= 0 && idx < 7) ? kRegs[idx] : nullptr;
+}
+
+const char* phys_xmm(int idx) {
+    static const char* const kRegs[6] = {"xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11"};
+    return (idx >= 0 && idx < 6) ? kRegs[idx] : nullptr;
+}
+
 }  // namespace
 
-std::string X64Emitter::emit_module(const IRModule& mod) {
+std::string X64Emitter::emit_module(const IRModule& mod, int opt_level) {
     std::ostringstream ss;
-    emit_module(mod, ss);
+    emit_module(mod, ss, opt_level);
     return ss.str();
 }
 
-void X64Emitter::emit_module(const IRModule& mod, std::ostream& os) {
-    X64Emitter emitter(os);
+void X64Emitter::emit_module(const IRModule& mod, std::ostream& os, int opt_level) {
+    X64Emitter emitter(os, opt_level);
     emitter.collect_constants(mod);
 
     os << ".intel_syntax noprefix\n";
@@ -177,6 +203,7 @@ std::string X64Emitter::block_label(size_t fn_index, const IRFunction& fn, int32
 
 X64Emitter::FrameLayout X64Emitter::compute_frame_layout(const IRFunction& fn) const {
     FrameLayout layout;
+    layout.vreg_phys_reg.assign(fn.next_vreg, -1);
     layout.vreg_rbp_offset.assign(fn.next_vreg, 0);
     layout.alloca_rbp_offset.assign(fn.next_vreg, 0);
 
@@ -201,9 +228,31 @@ X64Emitter::FrameLayout X64Emitter::compute_frame_layout(const IRFunction& fn) c
         }
     }
 
-    for (uint32_t v = 0; v < fn.next_vreg; ++v) {
-        cursor = align_up(cursor + 8, 8);
-        layout.vreg_rbp_offset[v] = static_cast<int32_t>(cursor);
+    if (opt_level_ >= 1) {
+        RegAllocResult ra = LinearScanRegAlloc::allocate(fn);
+        if (ra.vreg_phys_reg.size() == fn.next_vreg) {
+            layout.vreg_phys_reg = std::move(ra.vreg_phys_reg);
+        }
+        for (uint32_t v = 0; v < fn.next_vreg; ++v) {
+            if (v < ra.vreg_defined.size() && ra.vreg_defined[v] &&
+                layout.vreg_phys_reg[v] < 0) {
+                cursor = align_up(cursor + 8, 8);
+                layout.vreg_rbp_offset[v] = static_cast<int32_t>(cursor);
+            }
+        }
+        for (int g : ra.used_gprs) {
+            cursor = align_up(cursor + 8, 8);
+            layout.saved_gprs.emplace_back(g, static_cast<int32_t>(cursor));
+        }
+        for (int x : ra.used_xmms) {
+            cursor = align_up(cursor + 16, 16);
+            layout.saved_xmms.emplace_back(x, static_cast<int32_t>(cursor));
+        }
+    } else {
+        for (uint32_t v = 0; v < fn.next_vreg; ++v) {
+            cursor = align_up(cursor + 8, 8);
+            layout.vreg_rbp_offset[v] = static_cast<int32_t>(cursor);
+        }
     }
 
     uint32_t outgoing_bytes = 32;
@@ -235,6 +284,29 @@ void X64Emitter::load_operand_to_reg(const Operand& op, const char* reg64, const
         return;
     }
     if (op.kind == Operand::Kind::VReg) {
+        int phys = (op.vreg_id < frame.vreg_phys_reg.size()) ? frame.vreg_phys_reg[op.vreg_id] : -1;
+        if (phys >= 0) {
+            switch (op.type) {
+                case IRType::I1:
+                case IRType::I8:
+                    os_ << "  movzx " << reg32 << ", " << phys_gpr8(phys) << "\n";
+                    break;
+                case IRType::I16:
+                    os_ << "  movzx " << reg32 << ", " << phys_gpr16(phys) << "\n";
+                    break;
+                case IRType::I32:
+                    os_ << "  mov " << reg32 << ", " << phys_gpr32(phys) << "\n";
+                    break;
+                case IRType::I64:
+                case IRType::Ptr:
+                    os_ << "  mov " << reg64 << ", " << phys_gpr64(phys) << "\n";
+                    break;
+                default:
+                    os_ << "  mov " << reg32 << ", " << phys_gpr32(phys) << "\n";
+                    break;
+            }
+            return;
+        }
         int32_t off = frame.vreg_rbp_offset[op.vreg_id];
         switch (op.type) {
             case IRType::I1:
@@ -260,7 +332,28 @@ void X64Emitter::load_operand_to_reg(const Operand& op, const char* reg64, const
 
 void X64Emitter::store_reg_to_vreg(uint32_t vreg_id, IRType t, const char* reg64, const char* reg32,
                                    const char* reg8, const FrameLayout& frame) {
+    int phys = (vreg_id < frame.vreg_phys_reg.size()) ? frame.vreg_phys_reg[vreg_id] : -1;
+    if (phys >= 0) {
+        switch (t) {
+            case IRType::I1:
+            case IRType::I8:
+                os_ << "  movzx " << phys_gpr32(phys) << ", " << reg8 << "\n";
+                break;
+            case IRType::I16:
+            case IRType::I32:
+                os_ << "  mov " << phys_gpr32(phys) << ", " << reg32 << "\n";
+                break;
+            case IRType::I64:
+            case IRType::Ptr:
+                os_ << "  mov " << phys_gpr64(phys) << ", " << reg64 << "\n";
+                break;
+            default:
+                break;
+        }
+        return;
+    }
     int32_t off = frame.vreg_rbp_offset[vreg_id];
+    if (off == 0) return;
     switch (t) {
         case IRType::I1:
         case IRType::I8:
@@ -289,6 +382,13 @@ void X64Emitter::load_operand_to_xmm(const Operand& op, const char* xmm_reg,
         return;
     }
     if (op.kind == Operand::Kind::VReg) {
+        int phys = (op.vreg_id < frame.vreg_phys_reg.size()) ? frame.vreg_phys_reg[op.vreg_id] : -1;
+        if (phys >= 0) {
+            if (std::string(xmm_reg) != phys_xmm(phys)) {
+                os_ << "  movsd " << xmm_reg << ", " << phys_xmm(phys) << "\n";
+            }
+            return;
+        }
         int32_t off = frame.vreg_rbp_offset[op.vreg_id];
         os_ << "  movsd " << xmm_reg << ", QWORD PTR [rbp - " << off << "]\n";
     }
@@ -296,7 +396,15 @@ void X64Emitter::load_operand_to_xmm(const Operand& op, const char* xmm_reg,
 
 void X64Emitter::store_xmm_to_vreg(uint32_t vreg_id, const char* xmm_reg,
                                    const FrameLayout& frame) {
+    int phys = (vreg_id < frame.vreg_phys_reg.size()) ? frame.vreg_phys_reg[vreg_id] : -1;
+    if (phys >= 0) {
+        if (std::string(xmm_reg) != phys_xmm(phys)) {
+            os_ << "  movsd " << phys_xmm(phys) << ", " << xmm_reg << "\n";
+        }
+        return;
+    }
     int32_t off = frame.vreg_rbp_offset[vreg_id];
+    if (off == 0) return;
     os_ << "  movsd QWORD PTR [rbp - " << off << "], " << xmm_reg << "\n";
 }
 
@@ -308,6 +416,13 @@ void X64Emitter::emit_function(const IRFunction& fn, size_t fn_index) {
     os_ << "  push rbp\n";
     os_ << "  mov rbp, rsp\n";
     os_ << "  sub rsp, " << frame.frame_size << "\n";
+
+    for (const auto& [g, off] : frame.saved_gprs) {
+        os_ << "  mov QWORD PTR [rbp - " << off << "], " << phys_gpr64(g) << "\n";
+    }
+    for (const auto& [x, off] : frame.saved_xmms) {
+        os_ << "  movdqu XMMWORD PTR [rbp - " << off << "], " << phys_xmm(x) << "\n";
+    }
 
     for (size_t i = 0; i < fn.params.size(); ++i) {
         const auto& p = fn.params[i];
@@ -832,6 +947,12 @@ void X64Emitter::emit_instruction(const Instruction& inst, const IRFunction& fn,
                 } else {
                     load_operand_to_reg(inst.operands[0], "rax", "eax", "al", frame);
                 }
+            }
+            for (const auto& [x, off] : frame.saved_xmms) {
+                os_ << "  movdqu " << phys_xmm(x) << ", XMMWORD PTR [rbp - " << off << "]\n";
+            }
+            for (const auto& [g, off] : frame.saved_gprs) {
+                os_ << "  mov " << phys_gpr64(g) << ", QWORD PTR [rbp - " << off << "]\n";
             }
             os_ << "  mov rsp, rbp\n";
             os_ << "  pop rbp\n";

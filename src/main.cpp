@@ -4,6 +4,7 @@
 #include "common/diagnostics.hpp"
 #include "common/source_manager.hpp"
 #include "ir/ir_builder.hpp"
+#include "ir/ir_optimizer.hpp"
 #include "ir/ir_printer.hpp"
 #include "ir/ir_verifier.hpp"
 #include "lex/lexer.hpp"
@@ -162,12 +163,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (opts.opt_level >= 1) {
+        cppc::IROptimizer::optimize(ir_mod);
+        if (!cppc::IRVerifier::verify(ir_mod, &ir_err)) {
+            std::cerr << "cppc: post-opt IR verification error: " << ir_err << "\n";
+            return 1;
+        }
+    }
+
     if (opts.emit_ir) {
         cppc::IRPrinter::print(ir_mod, std::cout);
         return 0;
     }
 
-    std::string asm_text = cppc::X64Emitter::emit_module(ir_mod);
+    std::string asm_text = cppc::X64Emitter::emit_module(ir_mod, opts.opt_level);
     if (opts.emit_asm) {
         std::cout << asm_text;
         return 0;
