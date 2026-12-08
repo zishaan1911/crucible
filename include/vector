@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 namespace std {
 
@@ -18,7 +19,7 @@ private:
         }
         T* new_data = new T[new_cap];
         for (size_t i = 0; i < size_; ++i) {
-            new_data[i] = data_[i];
+            new_data[i] = std::move(data_[i]);
         }
         delete[] data_;
         data_ = new_data;
@@ -54,6 +55,26 @@ public:
         return *this;
     }
 
+    vector(vector&& other) : data_(other.data_), size_(other.size_), cap_(other.cap_) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.cap_ = 0;
+    }
+
+    vector& operator=(vector&& other) {
+        if (this == &other) {
+            return *this;
+        }
+        delete[] data_;
+        data_ = other.data_;
+        size_ = other.size_;
+        cap_ = other.cap_;
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.cap_ = 0;
+        return *this;
+    }
+
     ~vector() { delete[] data_; }
 
     void reserve(size_t new_cap) {
@@ -67,6 +88,14 @@ public:
             grow(cap_ + 1);
         }
         data_[size_] = val;
+        ++size_;
+    }
+
+    void push_back(T&& val) {
+        if (size_ == cap_) {
+            grow(cap_ + 1);
+        }
+        data_[size_] = std::move(val);
         ++size_;
     }
 

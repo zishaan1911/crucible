@@ -489,7 +489,10 @@ std::unique_ptr<TypeExpr> Parser::parse_ptr_ref_prefixes(std::unique_ptr<TypeExp
             }
         } else if (match(TokenKind::Amp)) {
             SourceSpan sp = SourceSpan::merge(base->span, previous().span);
-            base = std::make_unique<ReferenceTypeExpr>(sp, std::move(base));
+            base = std::make_unique<ReferenceTypeExpr>(sp, std::move(base), false);
+        } else if (match(TokenKind::AmpAmp)) {
+            SourceSpan sp = SourceSpan::merge(base->span, previous().span);
+            base = std::make_unique<ReferenceTypeExpr>(sp, std::move(base), true);
         } else {
             break;
         }
@@ -772,10 +775,28 @@ void Parser::parse_struct_into(DeclContainer target, std::vector<TemplateParam> 
             continue;
         }
 
-        bool is_virtual = match(TokenKind::KwVirtual);
+        bool is_virtual = false;
+        bool is_static = false;
+        SourceSpan spec_start = peek().span;
+        while (check(TokenKind::KwVirtual) || check(TokenKind::KwStatic) ||
+               check(TokenKind::KwInline)) {
+            if (match(TokenKind::KwVirtual)) {
+                is_virtual = true;
+            } else if (match(TokenKind::KwStatic)) {
+                is_static = true;
+            } else {
+                advance();
+            }
+        }
+        if (is_virtual && is_static) {
+            diags_.error(spec_start, "member cannot be both 'static' and 'virtual'");
+        }
 
         // Destructor: ~Name()
         if (check(TokenKind::Tilde)) {
+            if (is_static) {
+                diags_.error(spec_start, "destructors cannot be declared 'static'");
+            }
             auto dtor = parse_ctor_or_dtor(sname, true, cur_access, is_virtual);
             if (dtor) {
                 sd->methods.push_back(std::move(dtor));
@@ -789,7 +810,10 @@ void Parser::parse_struct_into(DeclContainer target, std::vector<TemplateParam> 
         if (check(TokenKind::Identifier) && peek().lexeme == sname &&
             peek(1).kind == TokenKind::LParen) {
             if (is_virtual) {
-                diags_.error(previous().span, "constructors cannot be declared 'virtual'");
+                diags_.error(spec_start, "constructors cannot be declared 'virtual'");
+            }
+            if (is_static) {
+                diags_.error(spec_start, "constructors cannot be declared 'static'");
             }
             auto ctor = parse_ctor_or_dtor(sname, false, cur_access, false);
             if (ctor) {
@@ -801,7 +825,7 @@ void Parser::parse_struct_into(DeclContainer target, std::vector<TemplateParam> 
         }
 
         // Field or method
-        SourceSpan mstart = is_virtual ? previous().span : peek().span;
+        SourceSpan mstart = (is_virtual || is_static) ? spec_start : peek().span;
         auto base_t = parse_base_type();
         if (!base_t) {
             synchronize_stmt();
@@ -833,6 +857,7 @@ void Parser::parse_struct_into(DeclContainer target, std::vector<TemplateParam> 
             auto fn = parse_function_rest(mstart, std::move(first_t), mname, false, true);
             if (fn) {
                 fn->is_method = true;
+                fn->is_static = is_static;
                 fn->is_virtual = is_virtual;
                 fn->access = cur_access;
                 fn->owner_struct_name = sname;
@@ -845,6 +870,9 @@ void Parser::parse_struct_into(DeclContainer target, std::vector<TemplateParam> 
         }
         if (is_virtual) {
             diags_.error(mstart, "fields cannot be declared 'virtual'");
+        }
+        if (is_static) {
+            diags_.error(mstart, "static data members are not yet supported (use static methods)");
         }
         if (is_op) {
             diags_.error(peek().span, "expected '(' after operator name");
@@ -1110,6 +1138,14 @@ void Parser::parse_container_item(DeclContainer target, bool is_extern_c) {
 void Parser::parse_func_or_global_into(DeclContainer target, bool is_extern_c,
                                        std::vector<TemplateParam> template_params) {
     SourceSpan start_span = peek().span;
+    bool is_static = false;
+    while (check(TokenKind::KwStatic) || check(TokenKind::KwInline)) {
+        if (match(TokenKind::KwStatic)) {
+            is_static = true;
+        } else {
+            advance();
+        }
+    }
     auto base_type = parse_base_type();
     if (!base_type) {
         synchronize_top_level();
@@ -1142,6 +1178,7 @@ void Parser::parse_func_or_global_into(DeclContainer target, bool is_extern_c,
     if (check(TokenKind::LParen)) {
         auto fn = parse_function_rest(start_span, std::move(first_type), decl_name, is_extern_c);
         if (fn) {
+            fn->is_static = is_static;
             fn->template_params = std::move(template_params);
             fn->namespace_path = namespace_stack_;
             target.functions.push_back(std::move(fn));
@@ -1362,7 +1399,7 @@ std::unique_ptr<Stmt> Parser::parse_stmt() {
         if (!al.has_value()) return nullptr;
         return std::make_unique<TypeAliasStmt>(sp, std::move(*al));
     }
-    if (starts_type()) {
+    if (check(TokenKind::KwStatic) || starts_type()) {
         return parse_var_decl_stmt(true);
     }
     if (check(TokenKind::KwIf)) {
@@ -1409,6 +1446,7 @@ std::unique_ptr<Stmt> Parser::parse_stmt() {
 
 std::unique_ptr<Stmt> Parser::parse_var_decl_stmt(bool expect_semicolon) {
     SourceSpan start_span = peek().span;
+    bool is_static = match(TokenKind::KwStatic);
     auto base_type = parse_base_type();
     if (!base_type) {
         return nullptr;
@@ -1450,9 +1488,15 @@ std::unique_ptr<Stmt> Parser::parse_var_decl_stmt(bool expect_semicolon) {
             expect(TokenKind::RParen, "expected ')' after constructor arguments");
             end_span = previous().span;
         }
-        items.push_back(VarDeclItem{SourceSpan::merge(name_tok.span, end_span),
-                                    std::move(decl_type), name_tok.lexeme, std::move(init),
-                                    std::move(ctor_args), is_direct_init, nullptr, nullptr});
+        VarDeclItem item;
+        item.span = SourceSpan::merge(name_tok.span, end_span);
+        item.type = std::move(decl_type);
+        item.name = name_tok.lexeme;
+        item.init = std::move(init);
+        item.ctor_args = std::move(ctor_args);
+        item.is_direct_init = is_direct_init;
+        item.is_static = is_static;
+        items.push_back(std::move(item));
         if (!match(TokenKind::Comma)) {
             break;
         }
@@ -1726,6 +1770,8 @@ std::string Parser::parse_operator_name() {
             advance();
             if (!expect(TokenKind::RParen, "expected ')' in operator()")) return "";
             return "operator()";
+        case TokenKind::Arrow: advance(); return "operator->";
+        case TokenKind::Bang: advance(); return "operator!";
         default:
             diags_.error(op.span, std::string("unsupported overloadable operator '") +
                                       op.lexeme + "'");

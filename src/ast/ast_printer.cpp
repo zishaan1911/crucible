@@ -182,7 +182,7 @@ void ASTPrinter::print_type(const TypeExpr* t) {
     }
     if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(t)) {
         print_type(r->pointee.get());
-        os_ << "&";
+        os_ << (r->is_rvalue ? "&&" : "&");
         return;
     }
     if (auto* a = dynamic_cast<const ArrayTypeExpr*>(t)) {

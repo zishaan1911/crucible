@@ -58,6 +58,9 @@ public:
     bool is_nullptr() const { return unqualified()->kind() == TypeKind::Nullptr; }
     bool is_pointer() const { return unqualified()->kind() == TypeKind::Pointer; }
     bool is_reference() const { return kind() == TypeKind::Reference; }
+    virtual bool is_rvalue_ref() const { return false; }
+    bool is_lvalue_reference() const { return kind() == TypeKind::Reference && !is_rvalue_ref(); }
+    bool is_rvalue_reference() const { return kind() == TypeKind::Reference && is_rvalue_ref(); }
     bool is_array() const { return unqualified()->kind() == TypeKind::Array; }
     bool is_enum() const { return unqualified()->kind() == TypeKind::Enum; }
     bool is_struct() const { return unqualified()->kind() == TypeKind::Struct; }
@@ -157,17 +160,23 @@ private:
 
 class ReferenceType : public Type {
 public:
-    explicit ReferenceType(const Type* pointee) : pointee_(pointee) {}
+    explicit ReferenceType(const Type* pointee, bool is_rvalue = false)
+        : pointee_(pointee), is_rvalue_(is_rvalue) {}
 
     TypeKind kind() const override { return TypeKind::Reference; }
-    std::string to_string() const override { return pointee_->to_string() + "&"; }
+    std::string to_string() const override {
+        return pointee_->to_string() + (is_rvalue_ ? "&&" : "&");
+    }
     uint32_t size_bytes() const override { return 8; }
     uint32_t align_bytes() const override { return 8; }
     const Type* strip_ref() const override { return pointee_; }
+    bool is_rvalue_ref() const override { return is_rvalue_; }
     const Type* pointee() const { return pointee_; }
+    bool is_rvalue() const { return is_rvalue_; }
 
 private:
     const Type* pointee_;
+    bool is_rvalue_ = false;
 };
 
 class ArrayType : public Type {
@@ -361,7 +370,10 @@ public:
 
     const Type* get_const_type(const Type* inner);
     const PointerType* get_pointer_type(const Type* pointee);
-    const ReferenceType* get_reference_type(const Type* pointee);
+    const ReferenceType* get_reference_type(const Type* pointee, bool is_rvalue = false);
+    const ReferenceType* get_rvalue_reference_type(const Type* pointee) {
+        return get_reference_type(pointee, true);
+    }
     const ArrayType* get_array_type(const Type* elem, uint64_t count);
     const FunctionType* get_function_type(const Type* ret, std::vector<const Type*> params,
                                           bool is_variadic = false);

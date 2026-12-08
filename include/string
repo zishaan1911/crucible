@@ -1,0 +1,233 @@
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+#include <utility>
+
+namespace std {
+
+class string {
+private:
+    char* data_;
+    size_t size_;
+    size_t cap_;
+
+    void grow(size_t min_cap) {
+        size_t new_cap = cap_ == 0 ? 15 : cap_ * 2;
+        if (new_cap < min_cap) {
+            new_cap = min_cap;
+        }
+        char* new_data = new char[new_cap + 1];
+        if (data_ && size_ > 0) {
+            memcpy(static_cast<void*>(new_data), static_cast<const void*>(data_), size_);
+        }
+        new_data[size_] = '\0';
+        delete[] data_;
+        data_ = new_data;
+        cap_ = new_cap;
+    }
+
+    void assign_chars(const char* s, size_t n) {
+        if (n > cap_ || data_ == nullptr) {
+            delete[] data_;
+            cap_ = n;
+            data_ = new char[cap_ + 1];
+        }
+        if (n > 0 && s) {
+            memcpy(static_cast<void*>(data_), static_cast<const void*>(s), n);
+        }
+        size_ = n;
+        data_[size_] = '\0';
+    }
+
+public:
+    static size_t npos() { return static_cast<size_t>(-1); }
+
+    string() : data_(nullptr), size_(0), cap_(0) {
+        data_ = new char[1];
+        data_[0] = '\0';
+    }
+
+    string(const char* s) : data_(nullptr), size_(0), cap_(0) {
+        size_t n = s ? strlen(s) : 0;
+        assign_chars(s, n);
+    }
+
+    string(const char* s, size_t n) : data_(nullptr), size_(0), cap_(0) {
+        assign_chars(s, n);
+    }
+
+    string(size_t n, char c) : data_(nullptr), size_(0), cap_(0) {
+        cap_ = n;
+        size_ = n;
+        data_ = new char[cap_ + 1];
+        for (size_t i = 0; i < n; ++i) {
+            data_[i] = c;
+        }
+        data_[size_] = '\0';
+    }
+
+    string(const string& other) : data_(nullptr), size_(0), cap_(0) {
+        assign_chars(other.data_, other.size_);
+    }
+
+    string(string&& other) : data_(other.data_), size_(other.size_), cap_(other.cap_) {
+        other.data_ = new char[1];
+        other.data_[0] = '\0';
+        other.size_ = 0;
+        other.cap_ = 0;
+    }
+
+    string& operator=(const string& other) {
+        if (this != &other) {
+            assign_chars(other.data_, other.size_);
+        }
+        return *this;
+    }
+
+    string& operator=(string&& other) {
+        if (this != &other) {
+            delete[] data_;
+            data_ = other.data_;
+            size_ = other.size_;
+            cap_ = other.cap_;
+            other.data_ = new char[1];
+            other.data_[0] = '\0';
+            other.size_ = 0;
+            other.cap_ = 0;
+        }
+        return *this;
+    }
+
+    string& operator=(const char* s) {
+        size_t n = s ? strlen(s) : 0;
+        assign_chars(s, n);
+        return *this;
+    }
+
+    ~string() { delete[] data_; }
+
+    size_t size() const { return size_; }
+    size_t length() const { return size_; }
+    size_t capacity() const { return cap_; }
+    bool empty() const { return size_ == 0; }
+
+    const char* c_str() const {
+        if (data_) return data_;
+        return "";
+    }
+    char* data() { return data_; }
+    const char* data() const { return data_; }
+
+    void clear() {
+        size_ = 0;
+        if (data_) {
+            data_[0] = '\0';
+        }
+    }
+
+    void reserve(size_t new_cap) {
+        if (new_cap > cap_) {
+            grow(new_cap);
+        }
+    }
+
+    void push_back(char c) {
+        if (size_ + 1 > cap_) {
+            grow(size_ + 1);
+        }
+        data_[size_] = c;
+        ++size_;
+        data_[size_] = '\0';
+    }
+
+    void pop_back() {
+        if (size_ > 0) {
+            --size_;
+            data_[size_] = '\0';
+        }
+    }
+
+    string& append(const char* s, size_t n) {
+        if (n == 0 || !s) return *this;
+        if (size_ + n > cap_) {
+            grow(size_ + n);
+        }
+        memcpy(static_cast<void*>(data_ + size_), static_cast<const void*>(s), n);
+        size_ += n;
+        data_[size_] = '\0';
+        return *this;
+    }
+
+    string& append(const char* s) { return append(s, s ? strlen(s) : 0); }
+    string& append(const string& other) { return append(other.data_, other.size_); }
+
+    string& operator+=(const string& other) { return append(other); }
+    string& operator+=(const char* s) { return append(s); }
+    string& operator+=(char c) {
+        push_back(c);
+        return *this;
+    }
+
+    string operator+(const string& rhs) const {
+        string out;
+        out.reserve(size_ + rhs.size_);
+        out.append(data_, size_);
+        out.append(rhs.data_, rhs.size_);
+        return out;
+    }
+
+    string operator+(const char* rhs) const {
+        size_t rn = rhs ? strlen(rhs) : 0;
+        string out;
+        out.reserve(size_ + rn);
+        out.append(data_, size_);
+        out.append(rhs, rn);
+        return out;
+    }
+
+    char& operator[](size_t i) { return data_[i]; }
+    const char& operator[](size_t i) const { return data_[i]; }
+
+    bool operator==(const string& rhs) const {
+        if (size_ != rhs.size_) return false;
+        return memcmp(static_cast<const void*>(data_), static_cast<const void*>(rhs.data_), size_) == 0;
+    }
+
+    bool operator==(const char* rhs) const {
+        if (!rhs) return size_ == 0;
+        return strcmp(c_str(), rhs) == 0;
+    }
+
+    bool operator!=(const string& rhs) const { return !(*this == rhs); }
+    bool operator!=(const char* rhs) const { return !(*this == rhs); }
+
+    bool operator<(const string& rhs) const { return strcmp(c_str(), rhs.c_str()) < 0; }
+
+    string substr(size_t pos, size_t len) const {
+        if (pos >= size_) return string();
+        size_t avail = size_ - pos;
+        if (len > avail) len = avail;
+        return string(data_ + pos, len);
+    }
+
+    size_t find(char c, size_t pos = 0) const {
+        for (size_t i = pos; i < size_; ++i) {
+            if (data_[i] == c) return i;
+        }
+        return npos();
+    }
+
+    size_t find(const char* sub, size_t pos = 0) const {
+        if (!sub) return npos();
+        size_t sub_len = strlen(sub);
+        if (sub_len == 0) return pos <= size_ ? pos : npos();
+        if (sub_len > size_ || pos > size_ - sub_len) return npos();
+        for (size_t i = pos; i <= size_ - sub_len; ++i) {
+            if (memcmp(static_cast<const void*>(data_ + i), static_cast<const void*>(sub), sub_len) == 0) return i;
+        }
+        return npos();
+    }
+};
+
+}  // namespace std

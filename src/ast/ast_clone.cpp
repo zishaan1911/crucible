@@ -50,7 +50,8 @@ std::unique_ptr<TypeExpr> ASTCloner::clone_type(const TypeExpr* te, const Templa
         return std::make_unique<PointerTypeExpr>(p->span, clone_type(p->pointee.get(), subst));
     }
     if (auto* r = dynamic_cast<const ReferenceTypeExpr*>(te)) {
-        return std::make_unique<ReferenceTypeExpr>(r->span, clone_type(r->pointee.get(), subst));
+        return std::make_unique<ReferenceTypeExpr>(r->span, clone_type(r->pointee.get(), subst),
+                                                   r->is_rvalue);
     }
     if (auto* a = dynamic_cast<const ArrayTypeExpr*>(te)) {
         std::optional<uint64_t> sz = a->size;
@@ -235,6 +236,7 @@ std::unique_ptr<Stmt> ASTCloner::clone_stmt(const Stmt* s, const TemplateSubst& 
             ni.name = it.name;
             ni.init = clone_expr(it.init.get(), subst);
             ni.is_direct_init = it.is_direct_init;
+            ni.is_static = it.is_static;
             ni.ctor_args.reserve(it.ctor_args.size());
             for (const auto& ca : it.ctor_args) {
                 ni.ctor_args.push_back(clone_expr(ca.get(), subst));
@@ -334,6 +336,7 @@ std::unique_ptr<FunctionDecl> ASTCloner::clone_function(const FunctionDecl& fn,
     out->is_virtual = fn.is_virtual;
     out->is_override = fn.is_override;
     out->is_pure_virtual = fn.is_pure_virtual;
+    out->is_static = fn.is_static;
     out->access = fn.access;
     out->owner_struct_name = fn.owner_struct_name;
     out->member_inits.reserve(fn.member_inits.size());

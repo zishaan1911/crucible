@@ -763,6 +763,78 @@ CPPC_TEST(linear_scan_regalloc) {
     CPPC_ASSERT(count_substr(asm_o1, "[rbp - ") < count_substr(asm_o0, "[rbp - "));
 }
 
+CPPC_TEST(rvalue_refs_and_mangling) {
+    TypeArena types;
+    const Type* i = types.int_type();
+    const ReferenceType* lref = types.get_reference_type(i, false);
+    const ReferenceType* rref = types.get_rvalue_reference_type(i);
+    CPPC_ASSERT(lref->is_lvalue_reference());
+    CPPC_ASSERT(!lref->is_rvalue_reference());
+    CPPC_ASSERT(rref->is_rvalue_reference());
+    CPPC_ASSERT(!rref->is_lvalue_reference());
+    CPPC_ASSERT_EQ(lref->to_string(), std::string("int&"));
+    CPPC_ASSERT_EQ(rref->to_string(), std::string("int&&"));
+
+    // Reference collapsing rules
+    CPPC_ASSERT_EQ(types.get_reference_type(lref, true), lref);
+    CPPC_ASSERT_EQ(types.get_reference_type(rref, false), lref);
+    CPPC_ASSERT_EQ(types.get_reference_type(rref, true), rref);
+
+    // Itanium ABI mangling: R for lvalue ref, O for rvalue ref
+    CPPC_ASSERT_EQ(Mangler::mangle_type(lref), std::string("Ri"));
+    CPPC_ASSERT_EQ(Mangler::mangle_type(rref), std::string("Oi"));
+
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file(
+        "rref_sema.cpp",
+        "int pick(int& x) { return 1; }\n"
+        "int pick(const int& x) { return 2; }\n"
+        "int pick(int&& x) { return 3; }\n"
+        "int main() {\n"
+        "  int a = 5;\n"
+        "  const int ca = 6;\n"
+        "  return pick(a) + pick(ca) + pick(static_cast<int&&>(a)) + pick(7);\n"
+        "}\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    CPPC_ASSERT(!diags.has_errors());
+    Sema sema(types, diags);
+    CPPC_ASSERT(sema.analyze(*tu));
+    IRBuilder builder;
+    IRModule mod = builder.build(*tu);
+    std::string err;
+    CPPC_ASSERT(IRVerifier::verify(mod, &err));
+}
+
+CPPC_TEST(static_locals_and_methods_ir) {
+    SourceManager sm;
+    uint32_t id = sm.add_virtual_file(
+        "static_sema.cpp",
+        "struct Counter {\n"
+        "  static int next() {\n"
+        "    static int n = 0;\n"
+        "    n += 1;\n"
+        "    return n;\n"
+        "  }\n"
+        "};\n"
+        "int main() { return Counter::next() + Counter::next(); }\n");
+    DiagnosticEngine diags(sm);
+    Lexer lex(sm, id, diags);
+    Parser parser(lex.tokenize_all(), diags);
+    auto tu = parser.parse_translation_unit();
+    CPPC_ASSERT(!diags.has_errors());
+    TypeArena types;
+    Sema sema(types, diags);
+    CPPC_ASSERT(sema.analyze(*tu));
+    IRBuilder builder;
+    IRModule mod = builder.build(*tu);
+    std::string err;
+    CPPC_ASSERT(IRVerifier::verify(mod, &err));
+    CPPC_ASSERT(!mod.globals.empty());
+}
+
 int main() {
     return cppc_test::run_all_tests();
 }

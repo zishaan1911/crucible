@@ -223,13 +223,19 @@ const PointerType* TypeArena::get_pointer_type(const Type* pointee) {
     return ptr;
 }
 
-const ReferenceType* TypeArena::get_reference_type(const Type* pointee) {
+const ReferenceType* TypeArena::get_reference_type(const Type* pointee, bool is_rvalue) {
+    // C++ reference collapsing: (& + &) -> &, (& + &&) -> &, (&& + &) -> &, (&& + &&) -> &&
+    if (pointee && pointee->is_reference()) {
+        auto* inner = static_cast<const ReferenceType*>(pointee);
+        bool collapsed_rval = inner->is_rvalue() && is_rvalue;
+        return get_reference_type(inner->pointee(), collapsed_rval);
+    }
     for (const auto& existing : ref_types_) {
-        if (existing->pointee() == pointee) {
+        if (existing->pointee() == pointee && existing->is_rvalue() == is_rvalue) {
             return existing.get();
         }
     }
-    auto created = std::make_unique<ReferenceType>(pointee);
+    auto created = std::make_unique<ReferenceType>(pointee, is_rvalue);
     const ReferenceType* ptr = created.get();
     ref_types_.push_back(std::move(created));
     return ptr;

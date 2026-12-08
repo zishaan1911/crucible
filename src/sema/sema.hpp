@@ -42,6 +42,7 @@ private:
     bool can_bind_reference(const ReferenceType* ref_type, const Expr& init_expr,
                             const Type* init_type) const;
     bool is_lvalue(const Expr* e) const;
+    bool is_xvalue(const Expr* e) const;
     bool is_modifiable_lvalue(const Expr* e) const;
     bool check_access(Access acc, const StructType* owner, SourceSpan sp,
                       const std::string& what);
@@ -152,6 +153,7 @@ private:
     bool deducing_return_type_ = false;
     const Type* deduced_return_type_ = nullptr;
     size_t lambda_counter_ = 0;
+    size_t static_local_counter_ = 0;
     std::unordered_set<const FunctionDecl*> analyzed_functions_;
     std::unordered_set<const FunctionDecl*> analyzing_functions_;
 };

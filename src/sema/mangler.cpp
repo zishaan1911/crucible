@@ -29,6 +29,8 @@ std::string encode_operator_or_name(const std::string& name) {
     if (name == "operator=") return "aS";
     if (name == "operator[]") return "ix";
     if (name == "operator()") return "cl";
+    if (name == "operator->") return "pt";
+    if (name == "operator!") return "nt";
     return encode_len_name(name);
 }
 
@@ -62,7 +64,7 @@ std::string Mangler::mangle_type(const Type* type) {
         }
         case TypeKind::Reference: {
             auto* rt = static_cast<const ReferenceType*>(type);
-            return "R" + mangle_type(rt->pointee());
+            return (rt->is_rvalue() ? "O" : "R") + mangle_type(rt->pointee());
         }
         case TypeKind::Array: {
             auto* at = static_cast<const ArrayType*>(type);

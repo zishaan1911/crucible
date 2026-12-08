@@ -116,8 +116,10 @@ struct PointerTypeExpr : TypeExpr {
 
 struct ReferenceTypeExpr : TypeExpr {
     std::unique_ptr<TypeExpr> pointee;
+    bool is_rvalue = false;
 
-    ReferenceTypeExpr(SourceSpan s, std::unique_ptr<TypeExpr> p) : pointee(std::move(p)) {
+    ReferenceTypeExpr(SourceSpan s, std::unique_ptr<TypeExpr> p, bool rval = false)
+        : pointee(std::move(p)), is_rvalue(rval) {
         span = s;
     }
 };
@@ -208,6 +210,7 @@ struct MemberAccessExpr : Expr {
     std::string member_name;
     bool is_arrow = false;
     const FieldInfo* resolved_field = nullptr;
+    FunctionDecl* resolved_arrow_op = nullptr;
 
     MemberAccessExpr(SourceSpan s, std::unique_ptr<Expr> obj, std::string name, bool arrow)
         : object(std::move(obj)), member_name(std::move(name)), is_arrow(arrow) {
@@ -221,6 +224,7 @@ struct MethodCallExpr : Expr {
     bool is_arrow = false;
     std::vector<std::unique_ptr<Expr>> args;
     FunctionDecl* resolved_method = nullptr;
+    FunctionDecl* resolved_arrow_op = nullptr;
     bool is_nonvirtual_call = false;
 
     MethodCallExpr(SourceSpan s, std::unique_ptr<Expr> obj, std::string name, bool arrow,
@@ -290,6 +294,7 @@ enum class UnaryOp {
 struct UnaryExpr : Expr {
     UnaryOp op;
     std::unique_ptr<Expr> operand;
+    FunctionDecl* resolved_operator = nullptr;
 
     UnaryExpr(SourceSpan s, UnaryOp o, std::unique_ptr<Expr> expr)
         : op(o), operand(std::move(expr)) {
@@ -443,6 +448,9 @@ struct VarDeclItem {
     std::unique_ptr<Expr> init;
     std::vector<std::unique_ptr<Expr>> ctor_args;
     bool is_direct_init = false;
+    bool is_static = false;
+    std::string static_mangled_name;
+    std::string static_guard_name;
     FunctionDecl* resolved_ctor = nullptr;
     Symbol* resolved_symbol = nullptr;
 };
@@ -640,6 +648,7 @@ struct MemberInit {
     std::string field_name;
     std::vector<std::unique_ptr<Expr>> args;
     const FieldInfo* resolved_field = nullptr;
+    FunctionDecl* resolved_arrow_op = nullptr;
     bool is_base_init = false;
     FunctionDecl* resolved_ctor = nullptr;
 };
@@ -661,6 +670,7 @@ struct FunctionDecl {
     std::unique_ptr<BlockStmt> body;  // nullptr for forward declaration / prototype
     bool is_extern_c = false;
     bool is_variadic = false;
+    bool is_static = false;
     bool is_method = false;
     bool is_const_method = false;
     bool is_constructor = false;
@@ -699,6 +709,7 @@ struct GlobalVarDecl {
     std::string name;
     std::unique_ptr<Expr> init;
     bool is_extern_c = false;
+    bool is_static = false;
     std::vector<std::string> namespace_path;
     Symbol* resolved_symbol = nullptr;
     std::string mangled_name;
